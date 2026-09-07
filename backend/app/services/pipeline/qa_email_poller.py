@@ -17,6 +17,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 import httpx
+from sqlalchemy import func
 
 from app import models
 from app.core.database import SessionLocal
@@ -228,7 +229,7 @@ async def poll_once() -> int:
                 registration = (
                     db.query(models.RepoWebhook)
                     .filter(
-                        models.RepoWebhook.repo == thread.repo,
+                        func.lower(models.RepoWebhook.repo) == thread.repo.lower(),
                         models.RepoWebhook.owner_id == thread.owner_id,
                     )
                     .first()

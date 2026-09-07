@@ -16,6 +16,7 @@ the JWT.
 import time
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app import models, schemas
@@ -166,7 +167,7 @@ async def get_task_detail(
     registration = None
     if card.pull_requests:
         registration = db.query(models.RepoWebhook).filter(
-            models.RepoWebhook.repo == card.pull_requests[0].repo,
+            func.lower(models.RepoWebhook.repo) == card.pull_requests[0].repo.lower(),
             models.RepoWebhook.owner_id == current_user.id,
         ).first()
     settings = resolve_settings(db, current_user.id, registration)
@@ -306,7 +307,7 @@ async def _registration_for_task(
     if not card.pull_requests:
         return None
     return db.query(models.RepoWebhook).filter(
-        models.RepoWebhook.repo == card.pull_requests[0].repo,
+        func.lower(models.RepoWebhook.repo) == card.pull_requests[0].repo.lower(),
         models.RepoWebhook.owner_id == current_user.id,
     ).first()
 
@@ -496,7 +497,7 @@ async def author_task(
         # An unregistered repo resolves to the account's own defaults, which
         # is the correct answer and the case `PRAgentDefaults` exists for.
         registration = db.query(models.RepoWebhook).filter(
-            models.RepoWebhook.repo == repo,
+            func.lower(models.RepoWebhook.repo) == repo.lower(),
             models.RepoWebhook.owner_id == current_user.id,
         ).first()
     settings = resolve_settings(db, current_user.id, registration, ticket_key=task_key)

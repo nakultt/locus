@@ -20,6 +20,7 @@ model that can act on what it reads.
 
 import asyncio
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -28,6 +29,7 @@ from pathlib import Path
 
 from langchain_core.prompts import ChatPromptTemplate
 
+from app.core.platform import STANDARD_POSIX_BIN_DIRS, ensure_platform_paths
 from app.schemas import (
     FindingSource,
     ReviewFinding,
@@ -54,7 +56,8 @@ def _find_binary(name: str) -> str | None:
 
     A plain shutil.which() only searches PATH, which misses tools installed into
     the active virtualenv when the server was started without activating it --
-    the common case under a process manager.
+    the common case under a process manager. On macOS/Unix, also checks standard
+    Homebrew and user tool directories when PATH is incomplete.
     """
     # Same directory as the current interpreter (venv Scripts/ or bin/).
     bin_dir = Path(sys.executable).parent
@@ -62,7 +65,18 @@ def _find_binary(name: str) -> str | None:
         if candidate.is_file():
             return str(candidate)
 
-    return shutil.which(name)
+    ensure_platform_paths()
+    found = shutil.which(name)
+    if found:
+        return found
+
+    # Fallback to direct check in standard macOS/Linux binary directories
+    for d in STANDARD_POSIX_BIN_DIRS:
+        for candidate in (d / name, d / f"{name}.exe"):
+            if candidate.is_file():
+                return str(candidate)
+
+    return None
 
 
 def _describe(exc: BaseException) -> str:
@@ -92,12 +106,14 @@ async def _run_binary(argv: list[str], timeout: int) -> subprocess.CompletedProc
 
     A thread has no such requirement and behaves the same on every platform.
     """
+    ensure_platform_paths()
     return await asyncio.to_thread(
         subprocess.run,
         argv,
         capture_output=True,
         timeout=timeout,
         check=False,
+        env=dict(os.environ),
     )
 
 
@@ -159,7 +175,7 @@ async def run_semgrep(files: dict[str, str]) -> tuple[list[SecurityFinding], str
         except Exception as e:
             return [], f"semgrep failed: {_describe(e)}"
 
-        temp_root = str(root)
+        temp_root = root.resolve()
 
     try:
         payload = json.loads(stdout.decode("utf-8", errors="replace") or "{}")
@@ -174,9 +190,14 @@ async def run_semgrep(files: dict[str, str]) -> tuple[list[SecurityFinding], str
         # Report the repo-relative path, not our scratch directory.
         path = result.get("path", "unknown")
         try:
-            path = str(Path(path).relative_to(temp_root)).replace("\\", "/")
+            # On macOS, /var is a symlink to /private/var. Both resolved forms ensure
+            # relative_to succeeds cleanly rather than raising ValueError.
+            path = str(Path(path).resolve().relative_to(temp_root)).replace("\\", "/")
         except (ValueError, TypeError):
-            pass
+            try:
+                path = str(Path(path).relative_to(root)).replace("\\", "/")
+            except (ValueError, TypeError):
+                pass
 
         check_id = result.get("check_id", "")
         findings.append(SecurityFinding(

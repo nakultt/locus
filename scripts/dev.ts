@@ -14,13 +14,41 @@
  */
 
 import { spawn, type Subprocess } from "bun";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 // fileURLToPath, not `.pathname`: on Windows the pathname of a file URL keeps a
 // leading slash ("/E:/Github/locus/"), which Bun cannot use as a cwd — the spawn
 // then fails as ENOENT on the *command*, which reads as "uv is not installed".
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
+
+/**
+ * Ensure Homebrew and common user tool directories are on PATH on macOS/Linux.
+ * When launched from IDEs, GUI launchers, or non-login shells, PATH is often
+ * restricted to /usr/bin:/bin:/usr/sbin:/sbin.
+ */
+function getAugmentedPath(): string {
+  const currentPath = process.env.PATH || "";
+  if (process.platform === "win32") {
+    return currentPath;
+  }
+  const home = process.env.HOME || "";
+  const standardDirs = [
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/usr/local/bin",
+    home ? path.join(home, ".local", "bin") : "",
+    home ? path.join(home, ".cargo", "bin") : "",
+    home ? path.join(home, ".bun", "bin") : "",
+  ].filter((p): p is string => Boolean(p) && existsSync(p));
+
+  const existingParts = currentPath.split(":");
+  const toAdd = standardDirs.filter((d) => !existingParts.includes(d));
+  return toAdd.length > 0 ? [...toAdd, currentPath].join(":") : currentPath;
+}
+
+process.env.PATH = getAugmentedPath();
 
 /**
  * The environment for the backend, without anything the repo-root `.env` defined.
@@ -46,11 +74,11 @@ const ROOT = fileURLToPath(new URL("..", import.meta.url));
  * one case where overriding the file is the point.
  */
 function childEnv(root: string): Record<string, string | undefined> {
-  const env = { ...process.env } as Record<string, string | undefined>;
+  const env = { ...process.env, PATH: getAugmentedPath() } as Record<string, string | undefined>;
 
   let contents: string;
   try {
-    contents = readFileSync(`${root}.env`, "utf8");
+    contents = readFileSync(path.resolve(root, ".env"), "utf8");
   } catch {
     return env; // No root .env: nothing to strip.
   }
@@ -96,13 +124,13 @@ const SERVICES: Service[] = [
   {
     name: "backend",
     cmd: ["uv", "run", "main.py"],
-    cwd: `${ROOT}backend`,
+    cwd: path.resolve(ROOT, "backend"),
     sanitizeEnv: true,
   },
   {
     name: "frontend",
     cmd: ["bun", "run", "dev"],
-    cwd: `${ROOT}frontend`,
+    cwd: path.resolve(ROOT, "frontend"),
   },
 ];
 
@@ -132,7 +160,7 @@ for (const service of SERVICES) {
     cmd: service.cmd,
     cwd: service.cwd,
     stdio: ["inherit", "inherit", "inherit"],
-    env: service.sanitizeEnv ? childEnv(ROOT) : process.env,
+    env: service.sanitizeEnv ? childEnv(ROOT) : { ...process.env, PATH: getAugmentedPath() },
 
     // One process dying takes the pair down. Leaving the survivor running
     // hides which half failed behind a wall of connection-refused errors from

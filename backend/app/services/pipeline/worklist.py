@@ -28,7 +28,7 @@ import json
 import logging
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app import models, schemas
@@ -198,7 +198,7 @@ def _resolve_agent_handles(
 
     try:
         registration = db.query(models.RepoWebhook).filter(
-            models.RepoWebhook.repo == repo,
+            func.lower(models.RepoWebhook.repo) == repo.lower(),
             models.RepoWebhook.owner_id == owner_id,
         ).first()
         settings = resolve_settings(db, owner_id, registration, ticket_key=ticket_key)

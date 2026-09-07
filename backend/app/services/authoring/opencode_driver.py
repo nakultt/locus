@@ -29,6 +29,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from app.core.platform import ensure_platform_paths
 from app.services.authoring import agent_runtime
 from app.services.authoring.authoring import AuthoringRequest, AuthoringResult, context_mode
 from app.services.authoring.workspace import (
@@ -52,7 +53,10 @@ logger = logging.getLogger(__name__)
 # moves, and a driver that pins today's flags breaks on an upgrade with a
 # non-zero exit and no useful message. Pin the exact invocation against the
 # installed version at integration time and record it in the README.
-DEFAULT_COMMAND = "opencode run --prompt-file {prompt} --cwd {workspace}"
+DEFAULT_COMMAND = (
+    "opencode run Follow the attached brief and implement it. "
+    "--dir {workspace} --auto -f {prompt}"
+)
 
 # The deployment-wide defaults. Each is now an account setting that falls back
 # to its environment variable; call the `agent_runtime` accessor rather than
@@ -795,14 +799,22 @@ def probe_cli(command: list[str], timeout: int = 6) -> str:
     indefinitely on its main verb and a settings page that inherits that is a
     page nobody can use to switch away from it.
     """
+    ensure_platform_paths()
+    env = dict(os.environ)
+    cmd = list(command)
+    if cmd:
+        resolved = shutil.which(cmd[0])
+        if resolved:
+            cmd[0] = resolved
     try:
         done = subprocess.run(
-            command,
+            cmd,
             capture_output=True,
             text=True,
             errors="replace",
             timeout=timeout,
             stdin=subprocess.DEVNULL,
+            env=env,
         )
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -826,9 +838,17 @@ async def run_agent(
         # the deployment's value at import and ignore the account's.
         timeout = agent_runtime.timeout_seconds(TIMEOUT_SECONDS)
 
+    ensure_platform_paths()
+    env = dict(os.environ)
+    cmd = list(command)
+    if cmd:
+        resolved = shutil.which(cmd[0])
+        if resolved:
+            cmd[0] = resolved
+
     try:
         process = await asyncio.create_subprocess_exec(
-            *command,
+            *cmd,
             cwd=str(workspace),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
@@ -840,6 +860,7 @@ async def run_agent(
             # wall clock killed it -- spending an attempt on a prompt nobody
             # saw.
             stdin=asyncio.subprocess.DEVNULL,
+            env=env,
         )
     except NotImplementedError:
         # The running event loop cannot spawn a subprocess, so run it on a
@@ -885,9 +906,17 @@ def _run_agent_blocking(
     which path ran -- including the timeout being reported as a spent attempt
     rather than an error.
     """
+    ensure_platform_paths()
+    env = dict(os.environ)
+    cmd = list(command)
+    if cmd:
+        resolved = shutil.which(cmd[0])
+        if resolved:
+            cmd[0] = resolved
+
     try:
         done = subprocess.run(
-            command,
+            cmd,
             cwd=str(workspace),
             capture_output=True,
             text=True,
@@ -896,6 +925,7 @@ def _run_agent_blocking(
             # As above: the threaded fallback must behave identically, or the
             # driver waits for a human on exactly one of the two code paths.
             stdin=subprocess.DEVNULL,
+            env=env,
         )
     except subprocess.TimeoutExpired:
         return 124, f"Timed out after {timeout}s"
@@ -964,6 +994,7 @@ def diff_size(workspace: Workspace, base_branch: str) -> tuple[int, int]:
 
 def run_shell(command: str, workspace: Path, timeout: int = 900) -> tuple[int, str]:
     """Run a configured shell command in the worktree, output captured."""
+    ensure_platform_paths()
     result = subprocess.run(
         command,
         cwd=str(workspace),
@@ -971,6 +1002,7 @@ def run_shell(command: str, workspace: Path, timeout: int = 900) -> tuple[int, s
         capture_output=True,
         text=True,
         timeout=timeout,
+        env=dict(os.environ),
     )
     return result.returncode, ((result.stdout or "") + (result.stderr or ""))[-4000:]
 

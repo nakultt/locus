@@ -511,10 +511,12 @@ async def _maybe_author_fix(
 
     for key in ticket_keys:
         try:
+            from sqlalchemy import func
+
             from app import models
 
             registration = db.query(models.RepoWebhook).filter(
-                models.RepoWebhook.repo == repo,
+                func.lower(models.RepoWebhook.repo) == repo.lower(),
                 models.RepoWebhook.owner_id == owner_id,
             ).first()
             settings = resolve_settings(db, owner_id, registration, ticket_key=key)

@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app import crud, models, schemas
@@ -160,7 +161,7 @@ async def github_webhook(
 
     # Find the registration for this repo and verify against its secret.
     registration = db.query(models.RepoWebhook).filter(
-        models.RepoWebhook.repo == repo_full_name,
+        func.lower(models.RepoWebhook.repo) == repo_full_name.lower(),
         models.RepoWebhook.enabled == 1,
     ).first()
 
@@ -301,7 +302,7 @@ async def register_repo(
     stored_reviewers = "\n".join(reviewers) if reviewers else None
 
     existing = db.query(models.RepoWebhook).filter(
-        models.RepoWebhook.repo == request.repo,
+        func.lower(models.RepoWebhook.repo) == request.repo.lower(),
         models.RepoWebhook.owner_id == current_user.id,
     ).first()
 
@@ -727,7 +728,7 @@ async def unregister_repo(
 ) -> None:
     """Remove a repo registration. Its webhook secret stops being accepted."""
     registration = db.query(models.RepoWebhook).filter(
-        models.RepoWebhook.repo == f"{owner}/{name}",
+        func.lower(models.RepoWebhook.repo) == f"{owner}/{name}".lower(),
         models.RepoWebhook.owner_id == current_user.id,
     ).first()
 
@@ -1126,7 +1127,7 @@ async def get_pr_activity(
         )
 
     registration = db.query(models.RepoWebhook).filter(
-        models.RepoWebhook.repo == repo,
+        func.lower(models.RepoWebhook.repo) == repo.lower(),
         models.RepoWebhook.owner_id == current_user.id,
     ).first()
     settings = resolve_settings(db, current_user.id, registration)
@@ -1443,7 +1444,7 @@ async def _run_review_job(
                 db,
                 job.owner_id,
                 db.query(models.RepoWebhook).filter(
-                    models.RepoWebhook.repo == job.repo,
+                    func.lower(models.RepoWebhook.repo) == job.repo.lower(),
                     models.RepoWebhook.owner_id == job.owner_id,
                 ).first(),
                 ticket_key=ticket_key,
@@ -1656,7 +1657,7 @@ async def run_pr_job(job_id: int) -> None:
             db.commit()
 
         registration = db.query(models.RepoWebhook).filter(
-            models.RepoWebhook.repo == job.repo,
+            func.lower(models.RepoWebhook.repo) == job.repo.lower(),
             models.RepoWebhook.owner_id == job.owner_id,
         ).first()
 

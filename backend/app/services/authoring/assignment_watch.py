@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import logging
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app import models, schemas
@@ -147,7 +148,7 @@ async def sweep_user(db: Session, *, owner_id: int) -> str | None:
             continue
 
         registration = db.query(models.RepoWebhook).filter(
-            models.RepoWebhook.repo == repo,
+            func.lower(models.RepoWebhook.repo) == repo.lower(),
             models.RepoWebhook.owner_id == owner_id,
         ).first()
         settings = resolve_settings(

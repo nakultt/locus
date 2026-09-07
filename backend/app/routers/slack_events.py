@@ -19,6 +19,7 @@ import re
 import time
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app import models
@@ -223,7 +224,7 @@ async def slack_events(
     registration = (
         db.query(models.RepoWebhook)
         .filter(
-            models.RepoWebhook.repo == thread.repo,
+            func.lower(models.RepoWebhook.repo) == thread.repo.lower(),
             models.RepoWebhook.owner_id == thread.owner_id,
         )
         .first()

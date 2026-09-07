@@ -226,7 +226,7 @@ class SettingsPrefetch:
         # account registers a handful of repos, so the whole set is one query
         # either way.
         self.registrations: dict[str, models.RepoWebhook] = {
-            row.repo: row
+            row.repo.lower(): row
             for row in db.query(models.RepoWebhook).filter(
                 models.RepoWebhook.owner_id == owner_id
             ).all()
@@ -234,7 +234,7 @@ class SettingsPrefetch:
 
     def registration(self, repo: str | None) -> models.RepoWebhook | None:
         """The repo's registration, or None -- never another account's."""
-        return self.registrations.get(repo) if repo else None
+        return self.registrations.get(repo.lower()) if repo else None
 
 
 def resolve_settings(

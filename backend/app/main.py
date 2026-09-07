@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.database import Base, engine
+from app.core.platform import ensure_platform_paths
 from app.routers import (
     auth,
     chat,
@@ -30,6 +31,9 @@ from app.services.worker import (
     qa_email_loop,
     worker_loop,
 )
+
+# Normalize tool discovery paths for macOS and Unix environments.
+ensure_platform_paths()
 
 
 @asynccontextmanager

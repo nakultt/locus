@@ -27,6 +27,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.core.platform import ensure_platform_paths, safe_code_root, safe_workspace_root
 from app.services.authoring import agent_runtime
 
 # A folder holding many repos, e.g. E:\\Github. Optional -- a repo Locus has
@@ -98,6 +99,7 @@ def run_git(
     Authentication therefore has to be explicit -- an authenticated URL -- for
     every git command that touches the network.
     """
+    ensure_platform_paths()
     env = {
         **os.environ,
         # Refuse to prompt on a terminal, and offer no askpass program.
@@ -338,7 +340,10 @@ def resolve_source(repo: str, source_path: str | None) -> Path | None:
     if not root_value:
         return None
 
-    root = Path(root_value).expanduser()
+    root = safe_code_root(root_value)
+    if root is None:
+        return None
+
     for candidate in (root / name, root / owner / name):
         if candidate.exists():
             _validate(candidate, repo)
@@ -355,12 +360,7 @@ def _validate(path: Path, repo: str) -> None:
 
 
 def workspace_root() -> Path:
-    root = agent_runtime.workspace_root_setting().strip()
-    if root:
-        return Path(root).expanduser()
-    import tempfile
-
-    return Path(tempfile.gettempdir()) / "locus-workspaces"
+    return safe_workspace_root(agent_runtime.workspace_root_setting())
 
 
 def allow_in_place() -> bool:

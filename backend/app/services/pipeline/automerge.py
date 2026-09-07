@@ -19,6 +19,7 @@ PR whose repo has auto-merge enabled.
 
 import logging
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app import models, schemas
@@ -209,7 +210,7 @@ async def sweep_once() -> int:
             registration = (
                 db.query(models.RepoWebhook)
                 .filter(
-                    models.RepoWebhook.repo == review.repo,
+                    func.lower(models.RepoWebhook.repo) == review.repo.lower(),
                     models.RepoWebhook.owner_id == review.owner_id,
                 )
                 .first()

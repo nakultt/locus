@@ -28,7 +28,7 @@ import asyncio
 import json
 import logging
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app import models, schemas
@@ -1093,7 +1093,7 @@ def _registration_for(
     reg = (
         db.query(models.RepoWebhook)
         .filter(
-            models.RepoWebhook.repo == repo,
+            func.lower(models.RepoWebhook.repo) == repo.lower(),
             models.RepoWebhook.owner_id == owner_id,
         )
         .first()
