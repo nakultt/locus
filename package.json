@@ -11,6 +11,7 @@
     "build": "cd frontend && bun run build",
     "lint": "cd frontend && bun run lint",
     "typecheck": "cd frontend && bun run typecheck",
+    "db:clone": "bun scripts/db-clone.ts",
     "test:backend": "cd backend && uv run pytest tests/ -q",
     "lint:backend": "cd backend && uv run ruff check ."
   },

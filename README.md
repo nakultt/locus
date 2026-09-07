@@ -173,6 +173,42 @@ Run it:
 uv run main.py
 ```
 
+#### Developing against a local copy of the cloud database
+
+Point `DATABASE_URL` at a Postgres on your own machine rather than at the hosted one. This is
+not only about latency: all five background loops sweep on a timer and every sweep ends in a
+message to a person, so a laptop sharing the job table with a deployment means two workers
+racing for the same rows — the loser is silent and the winner posts to somebody's Slack. The
+advisory locks in `app/core/locks.py` make concurrent sweeps safe *within* a deployment; they
+do not make it safe to attach a second one.
+
+Create the local database once:
+
+```bash
+createdb locus                       # or: psql -c "CREATE DATABASE locus"
+```
+
+Set `DATABASE_URL` to it and `CLOUD_DATABASE_URL` to the hosted one in `backend/.env`, then
+copy the data down:
+
+```bash
+bun run db:clone                     # from the repo root
+```
+
+It runs `pg_dump | psql`, dropping the target's `public` schema first so it can be re-run, and
+prints a row count per table at the end. It refuses to run when `DATABASE_URL` is not a local
+host, because the restore is destructive and the two URLs differ by one variable name in one
+file. `--schema-only`, `--data-only` and `--keep` are passed through for the narrower cases.
+
+> **Keep the deployment's `ENCRYPTION_KEY`.** Every integration credential in the copied rows is
+> Fernet-encrypted with the key the cloud database was written with. Generating a fresh one for
+> local development makes all of them permanently undecryptable, and each integration then fails
+> in a way that reads as a revoked token rather than as a configuration mistake. `SECRET_KEY` has
+> no such constraint — changing it only invalidates existing JWTs, so you sign in again.
+
+`pg_dump` must be at least as new as the server it reads; a distro's default client is often
+several majors behind a managed provider's.
+
 ### Frontend
 
 ```bash
