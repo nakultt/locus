@@ -78,6 +78,15 @@ export default function SettingsView() {
     requested === "automation" || requested === "system" ? requested : "profile"
   );
 
+  // Keep the visible tab in sync when a Settings link changes the URL.
+  useEffect(() => {
+    setTab(
+      requested === "automation" || requested === "system"
+        ? requested
+        : "profile"
+    );
+  }, [requested]);
+
   const changeTab = (next: Tab) => {
     setTab(next);
     // `replace`, not `push`: flicking between tabs should not fill the back
@@ -431,7 +440,8 @@ function ModelBackendPanel({
     });
 
   return (
-    <Section title="Model backend">
+    <div id="model-backend" className="scroll-mt-6">
+      <Section title="Model backend">
       <Panel>
         <PanelHeader
           icon={<Cpu aria-hidden />}
@@ -664,7 +674,8 @@ function ModelBackendPanel({
           )}
         </div>
       </Panel>
-    </Section>
+      </Section>
+    </div>
   );
 }
 

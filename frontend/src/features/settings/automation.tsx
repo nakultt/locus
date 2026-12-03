@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
@@ -150,6 +150,46 @@ function ServicePanel({ service }: { service: ServiceStatus }) {
   );
 }
 
+/* ── Simple settings categories ──────────────────────────────────────────── */
+
+function SettingsCategory({
+  number,
+  title,
+  description,
+  children,
+}: {
+  number: number;
+  title: string;
+  description: string;
+  children: ReactNode;
+}) {
+  return (
+    <details
+      className="group overflow-hidden rounded-xl border border-line bg-surface"
+    >
+      <summary className="flex cursor-pointer list-none items-center justify-between gap-4 p-4 transition-colors hover:bg-bg [&::-webkit-details-marker]:hidden">
+        <span className="min-w-0">
+          <span className="block text-sm font-semibold text-ink">
+            {number}. {title}
+          </span>
+          <span className="mt-1 block text-xs leading-relaxed text-muted">
+            {description}
+          </span>
+        </span>
+        <span className="shrink-0 text-xs font-medium text-muted group-open:hidden">
+          Expand
+        </span>
+        <span className="hidden shrink-0 text-xs font-medium text-muted group-open:inline">
+          Collapse
+        </span>
+      </summary>
+      <div className="space-y-6 border-t border-line p-4 sm:p-5">
+        {children}
+      </div>
+    </details>
+  );
+}
+
 /* ── Defaults ─────────────────────────────────────────────────────────────── */
 
 // The model dropdown's value meaning "type your own". A sentinel rather than
@@ -177,7 +217,15 @@ const parseLines = (raw: string) =>
  * the QA email — which reads as the feature being broken rather than
  * unconfigured.
  */
-function Defaults({ docsConnected }: { docsConnected: boolean }) {
+function Defaults({
+  docsConnected,
+  repositoriesSection,
+  diagnosticsSection,
+}: {
+  docsConnected: boolean;
+  repositoriesSection: ReactNode;
+  diagnosticsSection: ReactNode;
+}) {
   const toast = useToast();
   const [values, setValues] = useState<PRAgentDefaults | null>(null);
   const [presets, setPresets] = useState<AuthoringPreset[]>([]);
@@ -280,7 +328,12 @@ function Defaults({ docsConnected }: { docsConnected: boolean }) {
   const autonomous = values.authoring_mode === "autonomous";
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-4">
+      <SettingsCategory
+        number={1}
+        title="Agent Setup"
+        description="Choose how the agent works, when it starts, and how its workspace and notifications are configured."
+      >
       {/* ── Who writes the code ─────────────────────────────────────────
           A preset writes these dials into the form and nothing else. Every
           one of them stays visible and editable below, and the backend
@@ -1111,7 +1164,15 @@ function Defaults({ docsConnected }: { docsConnected: boolean }) {
           </Notice>
         )}
       </Section>
+      </SettingsCategory>
 
+      {repositoriesSection}
+
+      <SettingsCategory
+        number={3}
+        title="Instructions & Behaviour"
+        description="Set shared context and decide what happens after a pull request is merged."
+      >
       {/* ── Context ─────────────────────────────────────────────────────── */}
       <Section
         title="Standing context"
@@ -1257,6 +1318,9 @@ function Defaults({ docsConnected }: { docsConnected: boolean }) {
           </div>
         </Panel>
       </Section>
+      </SettingsCategory>
+
+      {diagnosticsSection}
 
       {/* Sticky, because this form is long enough that the save button was
           previously below the fold from the moment the page loaded. */}
@@ -1559,12 +1623,61 @@ export function AutomationSettings() {
     }
   };
 
-  return (
-    <div className="space-y-12">
-      {/* ── Readiness ───────────────────────────────────────────────────── */}
+  const repositoriesSection = (
+    <SettingsCategory
+      number={2}
+      title="Repositories & Workspace"
+      description="Register repositories so GitHub can notify Locus when work changes."
+    >
+      <Section
+        title="Registered repositories"
+        description="These repositories can trigger the automation through GitHub webhooks."
+        actions={
+          <Button size="sm" onClick={() => setRegisterOpen(true)}>
+            <Plus aria-hidden />
+            Register
+          </Button>
+        }
+      >
+        {loading ? (
+          <Skeleton className="h-24 w-full" />
+        ) : repos.length === 0 ? (
+          <EmptyState
+            compact
+            icon={<GitPullRequest aria-hidden />}
+            title="No repositories registered"
+            description="Register a repository to let GitHub send events to Locus. You can still analyse a pull request manually below."
+            action={
+              <Button size="sm" onClick={() => setRegisterOpen(true)}>
+                <Plus aria-hidden />
+                Register a repository
+              </Button>
+            }
+          />
+        ) : (
+          <Panel className="divide-y divide-line">
+            {repos.map((repo) => (
+              <RepoRow
+                key={repo.id}
+                repo={repo}
+                onRemove={() => setRemoving(repo)}
+              />
+            ))}
+          </Panel>
+        )}
+      </Section>
+    </SettingsCategory>
+  );
+
+  const diagnosticsSection = (
+    <SettingsCategory
+      number={4}
+      title="Tools & Diagnostics"
+      description="Check connected services or run an analysis for one pull request."
+    >
       <Section
         title="Pipeline readiness"
-        description="What a run can currently reach. A capability that is missing does not fail a run — it quietly makes its results thinner."
+        description="A quick view of the services and capabilities available to the agent."
       >
         {loading ? (
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -1596,52 +1709,9 @@ export function AutomationSettings() {
         )}
       </Section>
 
-      {/* ── Defaults ────────────────────────────────────────────────────── */}
-      <Defaults docsConnected={!!summary?.docs_connected} />
-
-      {/* ── Repositories ────────────────────────────────────────────────── */}
-      <Section
-        title="Registered repositories"
-        description="Registration is what lets GitHub notify Locus. The settings above already apply to every repository — this is about webhooks."
-        actions={
-          <Button size="sm" onClick={() => setRegisterOpen(true)}>
-            <Plus aria-hidden />
-            Register
-          </Button>
-        }
-      >
-        {loading ? (
-          <Skeleton className="h-24 w-full" />
-        ) : repos.length === 0 ? (
-          <EmptyState
-            compact
-            icon={<GitPullRequest aria-hidden />}
-            title="No repositories registered"
-            description="Without a webhook, nothing runs automatically. You can still analyse a specific pull request below."
-            action={
-              <Button size="sm" onClick={() => setRegisterOpen(true)}>
-                <Plus aria-hidden />
-                Register a repository
-              </Button>
-            }
-          />
-        ) : (
-          <Panel className="divide-y divide-line">
-            {repos.map((repo) => (
-              <RepoRow
-                key={repo.id}
-                repo={repo}
-                onRemove={() => setRemoving(repo)}
-              />
-            ))}
-          </Panel>
-        )}
-      </Section>
-
-      {/* ── One-off run ─────────────────────────────────────────────────── */}
       <Section
         title="Analyse a single pull request"
-        description="Works whether or not the repository is registered. Useful for checking a configuration change without waiting for a push."
+        description="Run an analysis manually without waiting for a GitHub event."
       >
         <Panel className="p-5">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
@@ -1677,7 +1747,6 @@ export function AutomationSettings() {
         </Panel>
       </Section>
 
-      {/* ── Where the models run ────────────────────────────────────────── */}
       <Notice
         tone="info"
         icon={<ShieldCheck aria-hidden />}
@@ -1688,6 +1757,31 @@ export function AutomationSettings() {
         none of them has a tool bound. Autonomous authoring is the only exception
         and is off until you hand over a specific ticket.
       </Notice>
+    </SettingsCategory>
+  );
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface p-4">
+        <div>
+          <h3 className="text-sm font-semibold text-ink">Automation settings</h3>
+          <p className="mt-1 text-sm text-muted">
+            Open a category to view or change its settings. Save your changes at the bottom.
+          </p>
+        </div>
+        <Link
+          href="/settings?tab=system#model-backend"
+          className="inline-flex items-center rounded-md border border-line px-3 py-2 text-sm font-medium text-ink transition-colors hover:bg-bg"
+        >
+          AI model configuration <span className="ml-2" aria-hidden>↗</span>
+        </Link>
+      </div>
+      <Defaults
+        docsConnected={!!summary?.docs_connected}
+        repositoriesSection={repositoriesSection}
+        diagnosticsSection={diagnosticsSection}
+      />
+
 
       <RegisterDialog
         open={registerOpen}
