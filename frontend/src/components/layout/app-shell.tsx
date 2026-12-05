@@ -4,8 +4,9 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { motion } from "framer-motion";
-import { LogOut, Menu, Search, Settings, User } from "lucide-react";
+import { LogOut, Menu, Plug, Search, Settings } from "lucide-react";
 import { useAuth } from "@/features/auth/auth-context";
+import { fetchIntegrationHealth } from "@/lib/api";
 import { NAV_ITEMS, isActivePath } from "@/components/layout/nav-config";
 import {
   CommandPalette,
@@ -47,6 +48,34 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   // A tap on a nav item in the drawer navigates; the drawer must not still be
   // over the page it navigated to.
   useEffect(() => setMobileNavOpen(false), [pathname]);
+
+  // Connections left the top bar for Settings, which is right while they work
+  // and wrong when one breaks: the background loops swallow their own
+  // failures, so an expired Gmail token otherwise shows up only as QA replies
+  // quietly no longer arriving. The account button carries a dot instead —
+  // visible from every page, and absent while everything is healthy, so it
+  // does not train anyone to ignore it. Polled slowly: health changes on the
+  // loops' schedule, in minutes.
+  const userId = user?.id;
+  const [failing, setFailing] = useState(0);
+  useEffect(() => {
+    if (!userId) return;
+    let cancelled = false;
+    const check = () =>
+      fetchIntegrationHealth()
+        .then((rows) => {
+          if (cancelled || !Array.isArray(rows)) return;
+          setFailing(rows.filter((r) => !r.healthy).length);
+        })
+        // A failed check is not evidence of a failing service.
+        .catch(() => {});
+    check();
+    const timer = setInterval(check, 5 * 60_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [userId, pathname]);
 
   const signOut = () => {
     logout();
@@ -132,10 +161,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
             <MenuRoot>
               <MenuTrigger
-                label="Account menu"
-                className="rounded-pill transition-opacity hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                label={failing > 0 ? `Account menu, ${failing} connection${failing === 1 ? "" : "s"} failing` : "Account menu"}
+                className="relative rounded-pill transition-opacity hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
               >
                 <Avatar name={user?.name} email={user?.email} />
+                {failing > 0 && (
+                  <span
+                    className="absolute -right-0.5 -top-0.5 size-3 rounded-pill border-2 border-bg bg-warning"
+                    title={`${failing} connection${failing === 1 ? "" : "s"} failing`}
+                    aria-label={`${failing} connection${failing === 1 ? "" : "s"} failing`}
+                  />
+                )}
               </MenuTrigger>
               <MenuContent width="w-60">
                 <div className="px-2.5 pb-2 pt-1.5">
@@ -145,14 +181,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   <p className="truncate text-xs text-muted">{user?.email}</p>
                 </div>
                 <MenuSeparator />
-                <MenuItem icon={<User />} onSelect={() => router.push("/settings")}>
-                  Profile
+                <MenuItem icon={<Settings />} onSelect={() => router.push("/settings")}>
+                  Settings
                 </MenuItem>
                 <MenuItem
-                  icon={<Settings />}
-                  onSelect={() => router.push("/settings?tab=automation")}
+                  icon={<Plug />}
+                  onSelect={() => router.push("/settings?tab=connections")}
                 >
-                  Automation
+                  <span className="flex flex-1 items-center justify-between gap-2">
+                    Connections
+                    {failing > 0 && (
+                      <span className="text-xs text-warning">{failing} failing</span>
+                    )}
+                  </span>
                 </MenuItem>
                 <MenuSeparator />
                 <MenuLabel>Theme</MenuLabel>

@@ -1,19 +1,22 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
   Activity,
   AlertTriangle,
+  Bell,
+  Bot,
+  CalendarClock,
   Check,
   Cpu,
+  FolderGit2,
+  GitMerge,
   LogOut,
   Plug,
   KeyRound,
   RefreshCw,
   ShieldCheck,
-  SlidersHorizontal,
   UserRound,
 } from "lucide-react";
 import { useAuth } from "@/features/auth/auth-context";
@@ -30,7 +33,18 @@ import {
   type LLMStatus,
 } from "@/lib/api";
 import { timeAgo } from "@/lib/datetime";
-import { AutomationSettings } from "@/features/settings/automation";
+import {
+  AgentSettings,
+  AutomationProvider,
+  CalendarSettings,
+  MergeSettings,
+  PeopleSettings,
+  PipelineReadiness,
+  RepositorySettings,
+  SaveBar,
+} from "@/features/settings/automation";
+import IntegrationsView from "@/features/integrations/integrations-view";
+import { cn } from "@/lib/utils";
 import { PageHeader, PageShell } from "@/components/layout/app-shell";
 import { ThemeToggle } from "@/components/layout/theme-toggle";
 import { Avatar } from "@/components/ui/avatar";
@@ -52,62 +66,131 @@ import { useToast } from "@/components/ui/toast";
 /**
  * Settings.
  *
- * Four tabs, because this page absorbed the automation configuration that used
- * to live behind a tab on the task board and would otherwise be a single column
- * of a dozen unrelated panels — appearance, then a profile modal, then five
- * hundred lines of pipeline dials, then the model server's health.
+ * One page per question, picked from a side list: your account, the services
+ * Locus is connected to, who writes the code, who hears about it, what happens on merge, which repositories, the
+ * calendar, and whether the machinery behind it is reachable. It replaced
+ * three tabs, one of which held about forty automation fields in accordions
+ * — grouped, but still a single long form nobody could take in at once.
  *
- * The tab is in the URL (`?tab=automation`) so it can be linked to. The
- * top-bar account menu and the Work page both point straight at Automation,
- * which is only useful if that address exists.
+ * The page is in the URL (`?tab=agent`) so it can be linked to. The old
+ * `?tab=automation` and `?tab=profile` addresses still resolve, because the
+ * top-bar account menu and the Work page point at them.
  */
 
-type Tab = "profile" | "automation" | "system";
+type Tab = "account" | "connections" | "agent" | "people" | "merge" | "repos" | "calendar" | "system";
 
-const TABS = [
-  { value: "profile" as const, label: "Profile", icon: <UserRound /> },
-  { value: "automation" as const, label: "Automation", icon: <SlidersHorizontal /> },
-  { value: "system" as const, label: "System", icon: <Cpu /> },
+const TABS: { value: Tab; label: string; blurb: string; icon: React.ReactNode }[] = [
+  { value: "account", label: "Account", blurb: "Profile, theme, sign out", icon: <UserRound /> },
+  { value: "connections", label: "Connections", blurb: "GitHub, Slack, Jira, Google…", icon: <Plug /> },
+  { value: "agent", label: "Coding agent", blurb: "Who writes the code, and when", icon: <Bot /> },
+  { value: "people", label: "Notifications", blurb: "Slack, reviewers, testers", icon: <Bell /> },
+  { value: "merge", label: "Review & merge", blurb: "What happens after approval", icon: <GitMerge /> },
+  { value: "repos", label: "Repositories", blurb: "Which repos Locus watches", icon: <FolderGit2 /> },
+  { value: "calendar", label: "Calendar", blurb: "Meeting conflict checks", icon: <CalendarClock /> },
+  { value: "system", label: "System", blurb: "The AI model Locus uses", icon: <Cpu /> },
 ];
+
+const LEGACY: Record<string, Tab> = {
+  profile: "account",
+  automation: "agent",
+  integrations: "connections",
+};
+
+function resolveTab(requested: string | null): Tab {
+  if (!requested) return "account";
+  if (requested in LEGACY) return LEGACY[requested];
+  return TABS.some((t) => t.value === requested) ? (requested as Tab) : "account";
+}
 
 export default function SettingsView() {
   const router = useRouter();
   const params = useSearchParams();
   const requested = params.get("tab");
-  const [tab, setTab] = useState<Tab>(
-    requested === "automation" || requested === "system" ? requested : "profile"
-  );
+  const [tab, setTab] = useState<Tab>(resolveTab(requested));
+
+  // Keep the visible page in sync when a Settings link changes the URL.
+  useEffect(() => {
+    setTab(resolveTab(requested));
+  }, [requested]);
 
   const changeTab = (next: Tab) => {
     setTab(next);
-    // `replace`, not `push`: flicking between tabs should not fill the back
+    // `replace`, not `push`: flicking between pages should not fill the back
     // stack with settings pages someone has to press Back through.
-    router.replace(next === "profile" ? "/settings" : `/settings?tab=${next}`, {
+    router.replace(next === "account" ? "/settings" : `/settings?tab=${next}`, {
       scroll: false,
     });
   };
 
+  const current = TABS.find((t) => t.value === tab) ?? TABS[0];
+
   return (
-    <PageShell width={tab === "automation" ? "wide" : "narrow"}>
-      <PageHeader
-        title="Settings"
-        description="Your account, what the pipeline does on your behalf, and whether the machinery behind it is reachable."
-      />
+    <AutomationProvider>
+      <PageShell>
+        <PageHeader title="Settings" />
 
-      <Tabs
-        className="mt-8"
-        ariaLabel="Settings sections"
-        items={TABS}
-        value={tab}
-        onChange={changeTab}
-      />
+        {/* Small screens: a scrolling tab strip. A side list needs width. */}
+        <Tabs
+          className="mt-6 lg:hidden"
+          ariaLabel="Settings pages"
+          items={TABS.map(({ value, label, icon }) => ({ value, label, icon }))}
+          value={tab}
+          onChange={changeTab}
+        />
 
-      <div className="mt-8">
-        {tab === "profile" && <ProfileTab />}
-        {tab === "automation" && <AutomationSettings />}
-        {tab === "system" && <SystemTab />}
-      </div>
-    </PageShell>
+        <div className="mt-6 lg:mt-8 lg:grid lg:grid-cols-[15rem_minmax(0,1fr)] lg:gap-10">
+          <nav aria-label="Settings pages" className="hidden lg:block">
+            <ul className="sticky top-6 space-y-1">
+              {TABS.map((t) => {
+                const active = t.value === tab;
+                return (
+                  <li key={t.value}>
+                    <button
+                      type="button"
+                      aria-current={active ? "page" : undefined}
+                      onClick={() => changeTab(t.value)}
+                      className={cn(
+                        "flex w-full items-start gap-3 rounded-lg px-3 py-2.5 text-left transition-colors",
+                        "[&_svg]:mt-0.5 [&_svg]:size-4 [&_svg]:shrink-0",
+                        active
+                          ? "bg-surface-2 text-ink"
+                          : "text-muted hover:bg-surface-2/60 hover:text-ink"
+                      )}
+                    >
+                      {t.icon}
+                      <span className="min-w-0">
+                        <span className="block text-sm font-medium">{t.label}</span>
+                        <span className="block text-xs text-subtle">{t.blurb}</span>
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </nav>
+
+          <div className="min-w-0 max-w-3xl">
+            <div className="mb-6">
+              <h2 className="text-h2 text-ink">{current.label}</h2>
+              <p className="mt-1 text-sm text-muted">{current.blurb}</p>
+            </div>
+
+            {tab === "account" && <ProfileTab />}
+            {tab === "connections" && <ConnectionsTab />}
+            {tab === "agent" && <AgentSettings />}
+            {tab === "people" && <PeopleSettings />}
+            {tab === "merge" && <MergeSettings />}
+            {tab === "repos" && <RepositorySettings />}
+            {tab === "calendar" && <CalendarSettings />}
+            {tab === "system" && <SystemTab />}
+
+            {/* On every page, not only the automation ones: edits survive a
+                page switch, so the reminder that they are unsaved must too. */}
+            <SaveBar />
+          </div>
+        </div>
+      </PageShell>
+    </AutomationProvider>
   );
 }
 
@@ -237,30 +320,6 @@ function ProfileTab() {
             </p>
           </div>
           <ThemeToggle />
-        </Panel>
-      </Section>
-
-      <Section
-        title="Connections"
-        description="Locus reads and writes through your own credentials."
-      >
-        <Panel className="flex flex-wrap items-center justify-between gap-4 p-5">
-          <div className="flex items-center gap-3">
-            <span className="flex size-9 items-center justify-center rounded-md bg-surface-2">
-              <Plug className="size-4 text-subtle" aria-hidden />
-            </span>
-            <div>
-              <p className="text-h3 text-ink">Connected services</p>
-              <p className="mt-0.5 text-sm text-muted">
-                GitHub, Jira, Slack, Linear and Google Workspace.
-              </p>
-            </div>
-          </div>
-          <Button asChild variant="secondary" size="sm">
-            {/* The old button here pointed at `/integrations/integrations-page`,
-                which is not a route — it 404'd. */}
-            <Link href="/integrations">Manage</Link>
-          </Button>
         </Panel>
       </Section>
 
@@ -431,7 +490,8 @@ function ModelBackendPanel({
     });
 
   return (
-    <Section title="Model backend">
+    <div id="model-backend" className="scroll-mt-6">
+      <Section title="Model backend">
       <Panel>
         <PanelHeader
           icon={<Cpu aria-hidden />}
@@ -664,29 +724,21 @@ function ModelBackendPanel({
           )}
         </div>
       </Panel>
-    </Section>
+      </Section>
+    </div>
   );
 }
 
-/* ── System ───────────────────────────────────────────────────────────────── */
+/* ── Connections ──────────────────────────────────────────────────────────── */
 
-function SystemTab() {
-  const [llm, setLlm] = useState<LLMStatus | null>(null);
+/**
+ * Connect a service, see what it unlocks, and see whether it is still working
+ * — three views of one thing that used to live on three different pages
+ * (Connections in the top bar, readiness under Automation, health under
+ * System).
+ */
+function ConnectionsTab() {
   const [health, setHealth] = useState<IntegrationHealthEntry[]>([]);
-  const [loadingLlm, setLoadingLlm] = useState(true);
-
-  const refreshLlm = useCallback(async () => {
-    try {
-      setLlm(await checkLLMStatus());
-    } catch {
-      setLlm({
-        available: false,
-        message: "Cannot reach the Locus backend.",
-      });
-    } finally {
-      setLoadingLlm(false);
-    }
-  }, []);
 
   // Health changes on the poller's schedule (minutes), not the model's, so it
   // is fetched once rather than on the 15s model-status interval.
@@ -699,30 +751,13 @@ function SystemTab() {
     }
   }, []);
 
-  // A local server's readiness changes while you watch — a model finishes
-  // loading — so it is worth polling closely. A hosted provider's check is a
-  // request to a third party on a metered key, and polling that every fifteen
-  // seconds for as long as a settings tab is left open is a cost with no
-  // corresponding signal.
-  const interval = llm?.is_local === false ? 60000 : 15000;
-
   useEffect(() => {
-    refreshLlm();
     refreshHealth();
-  }, [refreshLlm, refreshHealth]);
-
-  useEffect(() => {
-    const timer = setInterval(refreshLlm, interval);
-    return () => clearInterval(timer);
-  }, [refreshLlm, interval]);
+  }, [refreshHealth]);
 
   return (
     <div className="space-y-10">
-      <ModelBackendPanel
-        llm={llm}
-        loading={loadingLlm}
-        onRefresh={refreshLlm}
-      />
+      <IntegrationsView />
 
       {/* ── Integration health ──────────────────────────────────────────────
           The background loops swallow their own failures so one dead
@@ -734,8 +769,8 @@ function SystemTab() {
           once it has been attempted, and "never attempted" is not a state
           worth a row. */}
       <Section
-        title="Integration health"
-        description="What the background loops last saw. A service that has never been attempted is absent rather than reported healthy."
+        title="Is it still working?"
+        description="What happened the last time Locus used each service. A service it has never tried yet isn't listed."
         actions={
           <IconButton
             label="Refresh health"
@@ -801,6 +836,55 @@ function SystemTab() {
           </Panel>
         )}
       </Section>
+
+
+      <PipelineReadiness />
+    </div>
+  );
+}
+
+/* ── System ───────────────────────────────────────────────────────────────── */
+
+function SystemTab() {
+  const [llm, setLlm] = useState<LLMStatus | null>(null);
+  const [loadingLlm, setLoadingLlm] = useState(true);
+
+  const refreshLlm = useCallback(async () => {
+    try {
+      setLlm(await checkLLMStatus());
+    } catch {
+      setLlm({
+        available: false,
+        message: "Cannot reach the Locus backend.",
+      });
+    } finally {
+      setLoadingLlm(false);
+    }
+  }, []);
+
+  // A local server's readiness changes while you watch — a model finishes
+  // loading — so it is worth polling closely. A hosted provider's check is a
+  // request to a third party on a metered key, and polling that every fifteen
+  // seconds for as long as a settings tab is left open is a cost with no
+  // corresponding signal.
+  const interval = llm?.is_local === false ? 60000 : 15000;
+
+  useEffect(() => {
+    refreshLlm();
+  }, [refreshLlm]);
+
+  useEffect(() => {
+    const timer = setInterval(refreshLlm, interval);
+    return () => clearInterval(timer);
+  }, [refreshLlm, interval]);
+
+  return (
+    <div className="space-y-10">
+      <ModelBackendPanel
+        llm={llm}
+        loading={loadingLlm}
+        onRefresh={refreshLlm}
+      />
 
       <Section title="About">
         <Panel tone="quiet" className="p-5">

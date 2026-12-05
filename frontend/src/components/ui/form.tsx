@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { Check, ChevronDown, Minus } from "lucide-react";
+import { createPortal } from "react-dom";
 import { cn } from "@/lib/utils";
 
 /**
@@ -154,37 +155,315 @@ const Textarea = React.forwardRef<HTMLTextAreaElement, TextareaProps>(
 Textarea.displayName = "Textarea";
 
 /* ── Select ───────────────────────────────────────────────────────────────
-   A styled native <select>. A custom listbox would need focus trapping, type-
-   ahead and touch handling to match what the platform already does correctly;
-   the only thing wrong with the native control is its chrome, so only the
-   chrome is replaced. */
+   A themed listbox with the native <select>'s API: `value`, an `onChange`
+   that receives `{ target: { value } }`, and <option> children. Callers did
+   not change when it replaced the native control.
 
-export interface SelectProps
-  extends React.SelectHTMLAttributes<HTMLSelectElement> {
+   The native control was kept at first on the argument that only its chrome
+   was wrong. That turned out not to be true: the open list is drawn by the
+   operating system, in its own font, colours and light/dark mode, and no CSS
+   reaches it in most browsers — so every dropdown in Settings opened as a
+   grey system menu on top of a themed page. The behaviour the platform gave
+   for free is reimplemented here: arrows, Home/End, Enter/Space, Escape,
+   type-ahead, and closing on an outside press.
+
+   The list is portalled and positioned from the trigger, because several
+   selects sit inside `overflow-hidden` containers (the Advanced disclosure)
+   that would clip an anchored list. */
+
+export interface SelectProps {
+  id?: string;
+  value?: string | number | readonly string[];
+  onChange?: (event: { target: { value: string } }) => void;
+  disabled?: boolean;
+  className?: string;
+  children?: React.ReactNode;
   selectSize?: "sm" | "md";
+  "aria-label"?: string;
+  "aria-describedby"?: string;
 }
 
-const Select = React.forwardRef<HTMLSelectElement, SelectProps>(
-  ({ className, children, selectSize = "md", ...props }, ref) => (
-    <div className="relative">
-      <select
-        ref={ref}
-        className={cn(
-          controlBase,
-          "cursor-pointer appearance-none pr-9",
-          selectSize === "sm" ? "h-8 px-2.5 text-xs" : "h-9.5 px-3 text-sm",
-          className
-        )}
-        {...props}
-      >
-        {children}
-      </select>
-      <ChevronDown
-        className="pointer-events-none absolute right-2.5 top-1/2 size-4 -translate-y-1/2 text-subtle"
-        aria-hidden
-      />
-    </div>
-  )
+interface OptionItem {
+  value: string;
+  label: string;
+  disabled: boolean;
+}
+
+/** Flattens an <option>'s children to the text the native control would show. */
+const textOf = (node: React.ReactNode): string =>
+  React.Children.toArray(node)
+    .map((c) =>
+      typeof c === "string" || typeof c === "number"
+        ? String(c)
+        : React.isValidElement<{ children?: React.ReactNode }>(c)
+          ? textOf(c.props.children)
+          : ""
+    )
+    .join("");
+
+const optionsOf = (children: React.ReactNode): OptionItem[] =>
+  React.Children.toArray(children).flatMap((child) => {
+    if (!React.isValidElement<React.OptionHTMLAttributes<HTMLOptionElement>>(child))
+      return [];
+    if (child.type === React.Fragment)
+      return optionsOf((child.props as { children?: React.ReactNode }).children);
+    if (child.type !== "option") return [];
+    const label = textOf(child.props.children);
+    return [
+      {
+        value: child.props.value == null ? label : String(child.props.value),
+        label,
+        disabled: !!child.props.disabled,
+      },
+    ];
+  });
+
+const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
+  (
+    {
+      id,
+      value,
+      onChange,
+      disabled,
+      className,
+      children,
+      selectSize = "md",
+      "aria-label": ariaLabel,
+      "aria-describedby": ariaDescribedBy,
+    },
+    ref
+  ) => {
+    const options = optionsOf(children);
+    const current = value == null ? "" : String(value);
+    const selectedIndex = options.findIndex((o) => o.value === current);
+    const selected = options[selectedIndex] ?? options[0];
+
+    const [open, setOpen] = React.useState(false);
+    const [active, setActive] = React.useState(0);
+    const [rect, setRect] = React.useState<DOMRect | null>(null);
+    const triggerRef = React.useRef<HTMLButtonElement | null>(null);
+    const listRef = React.useRef<HTMLUListElement | null>(null);
+    const typed = React.useRef({ text: "", at: 0 });
+    const listId = React.useId();
+
+    const setRefs = (el: HTMLButtonElement | null) => {
+      triggerRef.current = el;
+      if (typeof ref === "function") ref(el);
+      else if (ref) ref.current = el;
+    };
+
+    const openList = () => {
+      if (disabled) return;
+      setRect(triggerRef.current?.getBoundingClientRect() ?? null);
+      setActive(Math.max(0, selectedIndex));
+      setOpen(true);
+    };
+
+    const close = (refocus = true) => {
+      setOpen(false);
+      if (refocus) triggerRef.current?.focus();
+    };
+
+    const choose = (i: number) => {
+      const opt = options[i];
+      if (!opt || opt.disabled) return;
+      if (opt.value !== current) onChange?.({ target: { value: opt.value } });
+      close();
+    };
+
+    const step = (from: number, dir: 1 | -1) => {
+      for (let n = 1; n <= options.length; n++) {
+        const i = (from + dir * n + options.length) % options.length;
+        if (!options[i].disabled) return i;
+      }
+      return from;
+    };
+
+    // Typing a letter jumps to the next option starting with what was typed,
+    // the way a native select does; the buffer resets after a pause.
+    const typeAhead = (key: string) => {
+      const now = Date.now();
+      typed.current.text =
+        now - typed.current.at > 600 ? key : typed.current.text + key;
+      typed.current.at = now;
+      const needle = typed.current.text.toLowerCase();
+      const i = options.findIndex(
+        (o) => !o.disabled && o.label.toLowerCase().startsWith(needle)
+      );
+      return i;
+    };
+
+    const onKeyDown = (e: React.KeyboardEvent) => {
+      if (disabled) return;
+      if (!open) {
+        if (["ArrowDown", "ArrowUp", "Enter", " "].includes(e.key)) {
+          e.preventDefault();
+          openList();
+        } else if (e.key.length === 1) {
+          const i = typeAhead(e.key);
+          if (i >= 0) onChange?.({ target: { value: options[i].value } });
+        }
+        return;
+      }
+      switch (e.key) {
+        case "ArrowDown":
+          e.preventDefault();
+          setActive((a) => step(a, 1));
+          break;
+        case "ArrowUp":
+          e.preventDefault();
+          setActive((a) => step(a, -1));
+          break;
+        case "Home":
+          e.preventDefault();
+          setActive(step(-1, 1));
+          break;
+        case "End":
+          e.preventDefault();
+          setActive(step(options.length, -1));
+          break;
+        case "Enter":
+        case " ":
+          e.preventDefault();
+          choose(active);
+          break;
+        case "Escape":
+          e.preventDefault();
+          close();
+          break;
+        case "Tab":
+          close(false);
+          break;
+        default:
+          if (e.key.length === 1) {
+            const i = typeAhead(e.key);
+            if (i >= 0) setActive(i);
+          }
+      }
+    };
+
+    // Outside press closes; scrolling or resizing closes too, rather than
+    // leaving a list floating where the trigger used to be.
+    React.useEffect(() => {
+      if (!open) return;
+      const onDown = (e: MouseEvent) => {
+        const t = e.target as Node;
+        if (!triggerRef.current?.contains(t) && !listRef.current?.contains(t))
+          close(false);
+      };
+      const onMove = (e: Event) => {
+        if (listRef.current?.contains(e.target as Node)) return;
+        close(false);
+      };
+      document.addEventListener("mousedown", onDown);
+      window.addEventListener("scroll", onMove, true);
+      window.addEventListener("resize", onMove);
+      return () => {
+        document.removeEventListener("mousedown", onDown);
+        window.removeEventListener("scroll", onMove, true);
+        window.removeEventListener("resize", onMove);
+      };
+    }, [open]);
+
+    React.useEffect(() => {
+      if (!open) return;
+      listRef.current
+        ?.querySelector<HTMLElement>(`[data-index="${active}"]`)
+        ?.scrollIntoView({ block: "nearest" });
+    }, [open, active]);
+
+    // Opens upwards when there is not room below, as the native list does.
+    const maxHeight = 280;
+    const below = rect ? window.innerHeight - rect.bottom - 8 : maxHeight;
+    const flip = rect ? below < Math.min(maxHeight, 160) && rect.top > below : false;
+
+    return (
+      <div className="relative">
+        <button
+          ref={setRefs}
+          id={id}
+          type="button"
+          role="combobox"
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          aria-controls={open ? listId : undefined}
+          aria-activedescendant={open ? `${listId}-${active}` : undefined}
+          aria-label={ariaLabel}
+          aria-describedby={ariaDescribedBy}
+          disabled={disabled}
+          onClick={() => (open ? close() : openList())}
+          onKeyDown={onKeyDown}
+          className={cn(
+            controlBase,
+            "flex cursor-pointer items-center pr-9 text-left",
+            selectSize === "sm" ? "h-8 px-2.5 text-xs" : "h-9.5 px-3 text-sm",
+            open && "border-accent ring-[3px] ring-accent/25",
+            className
+          )}
+        >
+          <span className="truncate">{selected?.label ?? ""}</span>
+        </button>
+        <ChevronDown
+          className={cn(
+            "pointer-events-none absolute right-2.5 top-1/2 size-4 -translate-y-1/2 text-subtle transition-transform",
+            open && "rotate-180"
+          )}
+          aria-hidden
+        />
+
+        {open &&
+          rect &&
+          createPortal(
+            <ul
+              ref={listRef}
+              id={listId}
+              role="listbox"
+              aria-label={ariaLabel}
+              style={{
+                position: "fixed",
+                left: rect.left,
+                minWidth: rect.width,
+                maxWidth: Math.max(rect.width, 360),
+                maxHeight,
+                ...(flip
+                  ? { bottom: window.innerHeight - rect.top + 6 }
+                  : { top: rect.bottom + 6 }),
+              }}
+              className="z-50 overflow-y-auto rounded-lg border border-line bg-surface p-1.5 shadow-pop"
+            >
+              {options.map((opt, i) => {
+                const isSelected = opt.value === current;
+                return (
+                  <li
+                    key={`${opt.value}-${i}`}
+                    id={`${listId}-${i}`}
+                    data-index={i}
+                    role="option"
+                    aria-selected={isSelected}
+                    aria-disabled={opt.disabled || undefined}
+                    onMouseEnter={() => !opt.disabled && setActive(i)}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => choose(i)}
+                    className={cn(
+                      "flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-sm text-ink",
+                      i === active && "bg-surface-2",
+                      isSelected && "font-medium",
+                      opt.disabled && "cursor-not-allowed opacity-45"
+                    )}
+                  >
+                    <span className="min-w-0 flex-1 truncate">{opt.label}</span>
+                    {isSelected && (
+                      <Check className="size-4 shrink-0 text-accent-strong" aria-hidden />
+                    )}
+                  </li>
+                );
+              })}
+            </ul>,
+            document.body
+          )}
+      </div>
+    );
+  }
 );
 Select.displayName = "Select";
 

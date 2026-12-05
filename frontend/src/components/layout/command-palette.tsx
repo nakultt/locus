@@ -8,6 +8,7 @@ import {
   CornerDownLeft,
   LogOut,
   MessageSquarePlus,
+  Plug,
   Search,
   Settings,
   SunMoon,
@@ -72,9 +73,17 @@ export function CommandPalette({
     return [
       ...go,
       {
+        id: "connections",
+        label: "Connections",
+        hint: "GitHub, Jira, Slack, Google and Linear",
+        icon: Plug,
+        group: "Go to",
+        run: () => router.push("/settings?tab=connections"),
+      },
+      {
         id: "settings",
         label: "Settings",
-        hint: "Profile, appearance, automation and system",
+        hint: "Account, connections, coding agent and system",
         icon: Settings,
         group: "Go to",
         run: () => router.push("/settings"),

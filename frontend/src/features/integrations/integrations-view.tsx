@@ -24,7 +24,6 @@ import {
   type CatalogEntry,
   type CatalogGroup,
 } from "@/features/integrations/catalog";
-import { PageHeader, PageShell } from "@/components/layout/app-shell";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Field, Input } from "@/components/ui/form";
@@ -43,6 +42,11 @@ import { useToast } from "@/components/ui/toast";
  * Grouped instead, with the Google group carrying one action for all eight,
  * and GitHub marked as required. Scanning a list of names down the left edge is
  * also simply faster than scanning tiles, which is what someone is doing here.
+ *
+ * Rendered inside Settings (`?tab=connections`) rather than as its own page:
+ * it is somewhere you go once to set things up and again when something
+ * breaks, not a daily destination worth a slot in the top bar. `/integrations`
+ * still exists as a redirect, because it is the OAuth return URL.
  */
 
 /* ── One service ──────────────────────────────────────────────────────────── */
@@ -430,7 +434,17 @@ export default function IntegrationsView() {
     } else if (error) {
       toast.error("Could not complete the connection", error.replace(/_/g, " "));
     }
-    window.history.replaceState({}, "", window.location.pathname);
+    // Only the outcome is stripped. The rest of the query — the Settings page
+    // this is rendered on is chosen by `?tab=` — has to survive, or the page
+    // jumps back to Account the moment the toast fires.
+    const kept = new URLSearchParams(window.location.search);
+    for (const key of ["success", "error", "service"]) kept.delete(key);
+    const rest = kept.toString();
+    window.history.replaceState(
+      {},
+      "",
+      rest ? `${window.location.pathname}?${rest}` : window.location.pathname
+    );
   }, [toast, refresh]);
 
   const startOAuth = (provider: "google" | "linear") => {
@@ -516,24 +530,24 @@ export default function IntegrationsView() {
   const githubConnected = connected.has("github");
 
   return (
-    <PageShell>
-      <PageHeader
-        title="Connections"
-        description="Locus reads and writes through your own credentials. Nothing here is required except GitHub — every other connection widens what a run can see or say."
-        actions={
-          !loading && (
-            <span className="tabular inline-flex items-center gap-2 rounded-pill border border-line bg-surface px-3.5 py-1.5 text-sm text-muted">
-              <Plug className="size-4 text-subtle" aria-hidden />
-              {connected.size} of {total} connected
-            </span>
-          )
-        }
-      />
+    <div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="max-w-prose text-sm text-muted">
+          Only GitHub is required. Each other service lets Locus see or post a
+          little more, always using your own account.
+        </p>
+        {!loading && (
+          <span className="tabular inline-flex items-center gap-2 rounded-pill border border-line bg-surface px-3.5 py-1.5 text-sm text-muted">
+            <Plug className="size-4 text-subtle" aria-hidden />
+            {connected.size} of {total} connected
+          </span>
+        )}
+      </div>
 
       {!loading && !githubConnected && (
         <Notice
           tone="warning"
-          className="mt-6"
+          className="mt-5"
           title="GitHub is not connected"
           icon={<Plug aria-hidden />}
         >
@@ -543,7 +557,7 @@ export default function IntegrationsView() {
         </Notice>
       )}
 
-      <div className="mt-8 space-y-10">
+      <div className="mt-6 space-y-10">
         {loading
           ? CATALOG.map((group) => (
               <div key={group.id} className="space-y-3">
@@ -613,6 +627,6 @@ export default function IntegrationsView() {
         }
         confirmLabel="Disconnect"
       />
-    </PageShell>
+    </div>
   );
 }

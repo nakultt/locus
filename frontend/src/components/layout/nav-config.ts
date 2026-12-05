@@ -2,7 +2,6 @@ import {
   CalendarDays,
   LayoutGrid,
   MessagesSquare,
-  Plug,
   type LucideIcon,
 } from "lucide-react";
 
@@ -20,6 +19,10 @@ import {
  * (`app/core/frontend_links.py`), and `/chatbot?id=` is a shareable deep link
  * into a conversation; renaming either buys a tidier URL and costs a broken
  * consent flow. The nav *labels* are what a user reads, and those are new.
+ *
+ * Connections is not here any more. It is set up once and revisited when
+ * something breaks, so it lives in Settings, and the top bar flags it on the
+ * account button only when a service is failing.
  */
 export interface NavItem {
   href: string;
@@ -47,12 +50,6 @@ export const NAV_ITEMS: readonly NavItem[] = [
     label: "Calendar",
     icon: CalendarDays,
     hint: "Conflicts, availability and fitting new work in",
-  },
-  {
-    href: "/integrations",
-    label: "Connections",
-    icon: Plug,
-    hint: "GitHub, Jira, Slack, Google and Linear",
   },
 ] as const;
 
