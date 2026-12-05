@@ -362,7 +362,7 @@ export default function TasksView() {
               description="A run starts when a pull request is opened or pushed to on a registered repository."
               action={
                 <Button asChild size="sm" variant="secondary">
-                  <Link href="/settings?tab=automation">
+                  <Link href="/settings?tab=repos">
                     <Settings2 aria-hidden />
                     Register a repository
                   </Link>
@@ -430,7 +430,7 @@ function BoardEmpty({
         description="Open GitHub issues and Jira tickets assigned to the accounts you connected appear here automatically — there is nothing to configure."
         action={
           <Button asChild size="sm" variant="secondary">
-            <Link href="/integrations">
+            <Link href="/settings?tab=connections">
               <Plug aria-hidden />
               Check your connections
             </Link>

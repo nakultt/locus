@@ -55,7 +55,7 @@ export function GettingStarted({
 
         <div className="ml-auto shrink-0">
           <Button asChild size="sm" variant="primary">
-            <Link href="/integrations">
+            <Link href="/settings?tab=connections">
               Connect GitHub
               <ArrowRight aria-hidden />
             </Link>
