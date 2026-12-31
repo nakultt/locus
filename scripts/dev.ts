@@ -118,7 +118,21 @@ type Service = {
    * kept there.
    */
   sanitizeEnv?: boolean;
+  /** Variables forced onto this child after everything else. */
+  overrides?: Record<string, string>;
 };
+
+/**
+ * The backend's port, pinned rather than inherited.
+ *
+ * Both halves read `PORT`: uvicorn through `main.py` (because that is what
+ * Render and Heroku set) and Next for its dev server. A launcher that exports
+ * `PORT=3000` for the frontend — a preview runner, a PaaS shell — therefore
+ * handed the same value to uvicorn, which bound 3000 first, and Next moved to
+ * the next free port while the browser bundle still called `localhost:8000`.
+ * Every request then failed as a network error. `BACKEND_PORT` is the knob.
+ */
+const BACKEND_PORT = process.env.BACKEND_PORT || "8000";
 
 const SERVICES: Service[] = [
   {
@@ -126,6 +140,7 @@ const SERVICES: Service[] = [
     cmd: ["uv", "run", "main.py"],
     cwd: path.resolve(ROOT, "backend"),
     sanitizeEnv: true,
+    overrides: { PORT: BACKEND_PORT },
   },
   {
     name: "frontend",
@@ -160,7 +175,10 @@ for (const service of SERVICES) {
     cmd: service.cmd,
     cwd: service.cwd,
     stdio: ["inherit", "inherit", "inherit"],
-    env: service.sanitizeEnv ? childEnv(ROOT) : { ...process.env, PATH: getAugmentedPath() },
+    env: {
+      ...(service.sanitizeEnv ? childEnv(ROOT) : { ...process.env, PATH: getAugmentedPath() }),
+      ...service.overrides,
+    },
 
     // One process dying takes the pair down. Leaving the survivor running
     // hides which half failed behind a wall of connection-refused errors from

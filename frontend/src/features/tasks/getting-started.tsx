@@ -15,7 +15,6 @@ import { Panel } from "@/components/ui/surface";
  */
 export function GettingStarted({
   summary,
-  board: _board,
 }: {
   summary: PRAgentSummary | null;
   board?: TaskBoard | null;
