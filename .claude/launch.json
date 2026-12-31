@@ -2,6 +2,12 @@
   "version": "0.0.1",
   "configurations": [
     {
+      "name": "full",
+      "runtimeExecutable": "bun",
+      "runtimeArgs": ["run", "dev"],
+      "port": 3000
+    },
+    {
       "name": "frontend",
       "runtimeExecutable": "bun",
       "runtimeArgs": ["run", "--cwd", "frontend", "dev"],
