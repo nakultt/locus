@@ -56,8 +56,8 @@ security = [
     "semgrep>=1.176.0",
 ]
 
-# Hosted model providers. OpenAI and Gemini speak the OpenAI wire format and
-# need nothing beyond langchain-openai, which is already a core dependency;
+# Hosted model providers. OpenAI, Gemini and Amazon Bedrock speak the OpenAI
+# wire format and need nothing beyond langchain-openai, which is already a core dependency;
 # Anthropic does not, so LLM_PROVIDER=anthropic needs this extra.
 hosted = [
     "langchain-anthropic>=1.7.1",

@@ -4,8 +4,9 @@ Local-first, with an explicit opt-in to a hosted provider.
 
 By default Locus talks to a local OpenAI-compatible server -- the MoE Model
 Manager proxy on http://127.0.0.1:8081/v1 -- and nothing it reads leaves the
-machine. The provider switches that: `openai`, `anthropic` and `gemini` send
-the same prompts to a hosted API with a key you supply.
+machine. The provider switches that: `openai`, `anthropic`, `gemini`,
+`opencode` and `bedrock` send the same prompts to a hosted API with a key you
+supply.
 
 That switch is a real change in what happens to your code, not a performance
 setting. The analysis models (the security scanner, the code reviewer, the QA
@@ -28,6 +29,7 @@ The status surface reports whether a key is present, not what it is.
 """
 
 import os
+import re
 
 import httpx
 from dotenv import load_dotenv
@@ -45,8 +47,9 @@ OPENAI = "openai"
 ANTHROPIC = "anthropic"
 GEMINI = "gemini"
 OPENCODE = "opencode"
+BEDROCK = "bedrock"
 
-PROVIDERS = (LOCAL, OPENAI, ANTHROPIC, GEMINI, OPENCODE)
+PROVIDERS = (LOCAL, OPENAI, ANTHROPIC, GEMINI, OPENCODE, BEDROCK)
 
 # Aliases people actually type. "moe" and "moe-local" are what the local
 # backend used to be called, and "claude" and "google" are the product names
@@ -63,6 +66,9 @@ _PROVIDER_ALIASES = {
     "open-code": OPENCODE,
     "opencode-zen": OPENCODE,
     "zen": OPENCODE,
+    "aws": BEDROCK,
+    "aws-bedrock": BEDROCK,
+    "amazon-bedrock": BEDROCK,
 }
 
 # Per-provider defaults. `smart_mode` selects the slower, stronger model.
@@ -72,6 +78,7 @@ _DEFAULT_MODELS = {
     ANTHROPIC: ("claude-haiku-4-5-20251001", "claude-opus-5"),
     GEMINI: ("gemini-2.5-flash", "gemini-2.5-pro"),
     OPENCODE: ("muse-spark-1.3-contributor-free", "muse-spark-1.3-contributor-free"),
+    BEDROCK: ("openai.gpt-oss-20b-1:0", "openai.gpt-oss-120b-1:0"),
 }
 
 # Gemini is reached through its OpenAI-compatible endpoint rather than a fourth
@@ -90,7 +97,24 @@ _ENV_KEYS = {
     ANTHROPIC: "ANTHROPIC_API_KEY",
     GEMINI: "GEMINI_API_KEY",
     OPENCODE: "OPENCODE_API_KEY",
+    # The name AWS's own SDKs read a Bedrock API key from.
+    BEDROCK: "AWS_BEARER_TOKEN_BEDROCK",
 }
+
+
+def _bedrock_base_url() -> str:
+    """
+    Bedrock's OpenAI-compatible endpoint, which is specific to an AWS region.
+
+    Read on each call rather than at import like the constants above, because
+    the region is its own variable: `AWS_REGION` then `AWS_DEFAULT_REGION`, the
+    order the AWS SDKs use.
+    """
+    override = os.getenv("BEDROCK_BASE_URL")
+    if override:
+        return override
+    region = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "us-east-1"
+    return f"https://bedrock-runtime.{region}.amazonaws.com/openai/v1"
 
 
 def normalize_provider(raw: str | None) -> str:
@@ -182,6 +206,8 @@ def _base_url(provider: str) -> str:
         return GEMINI_BASE_URL
     if provider == OPENCODE:
         return OPENCODE_BASE_URL
+    if provider == BEDROCK:
+        return _bedrock_base_url()
     return ANTHROPIC_BASE_URL
 
 
@@ -274,7 +300,7 @@ def get_llm(smart_mode: bool = False, temperature: float = 0.1) -> BaseChatModel
             use_responses_api=True,
         )
 
-    # local, openai and gemini all speak the OpenAI wire format.
+    # local, openai, gemini and bedrock all speak the OpenAI wire format.
     return ChatOpenAI(
         model=model,
         base_url=_base_url(provider),
@@ -283,6 +309,10 @@ def get_llm(smart_mode: bool = False, temperature: float = 0.1) -> BaseChatModel
         timeout=timeout,
         max_retries=1,
     )
+
+
+# Only at the very start: an answer that quotes the tag further in is an answer.
+_LEADING_REASONING = re.compile(r"\A\s*<reasoning>.*?</reasoning>\s*", re.DOTALL)
 
 
 def message_text(response) -> str:
@@ -309,11 +339,14 @@ def message_text(response) -> str:
     `encrypted_content` and an Anthropic thinking block holds `thinking` -- so
     taking `text` alone both selects the answer and excludes the scratchpad,
     which must never reach a prompt-parser or a rendered finding.
+
+    A plain string can carry a scratchpad too: GPT OSS on Bedrock can write its
+    reasoning inline, as a `<reasoning>` block ahead of the answer.
     """
     content = getattr(response, "content", response)
 
     if isinstance(content, str):
-        return content
+        return _LEADING_REASONING.sub("", content)
 
     if isinstance(content, list):
         return "".join(
@@ -362,6 +395,21 @@ async def _check_local() -> tuple[bool, str]:
         return False, f"Model server check failed: {e}"
 
 
+def _bedrock_models_url() -> str:
+    """
+    Where to list models for the configured Bedrock endpoint.
+
+    `bedrock-runtime` does not implement the OpenAI-compatible `GET /models`;
+    the list lives on the `bedrock` control plane in the same region. Any other
+    endpoint (`bedrock-mantle`, a gateway) is asked directly.
+    """
+    base = _base_url(BEDROCK).rstrip("/")
+    host = httpx.URL(base).host
+    if host.startswith("bedrock-runtime."):
+        return f"https://{host.replace('bedrock-runtime.', 'bedrock.', 1)}/foundation-models"
+    return base + "/models"
+
+
 async def _check_hosted(provider: str) -> tuple[bool, str]:
     """
     Confirm the key works, by listing models rather than by generating.
@@ -376,6 +424,7 @@ async def _check_hosted(provider: str) -> tuple[bool, str]:
         ANTHROPIC: "Anthropic",
         GEMINI: "Gemini",
         OPENCODE: "OpenCode Zen",
+        BEDROCK: "Amazon Bedrock",
     }[provider]
 
     if not key:
@@ -390,6 +439,9 @@ async def _check_hosted(provider: str) -> tuple[bool, str]:
     elif provider == OPENCODE:
         url = _base_url(OPENCODE).rstrip("/").removesuffix("/responses") + "/models"
         headers = {"Authorization": f"Bearer {key}"}
+    elif provider == BEDROCK:
+        url = _bedrock_models_url()
+        headers = {"Authorization": f"Bearer {key}"}
     else:
         url = _base_url(provider).rstrip("/") + "/models"
         headers = {"Authorization": f"Bearer {key}"}
@@ -402,6 +454,14 @@ async def _check_hosted(provider: str) -> tuple[bool, str]:
     except Exception as e:
         return False, f"{label} check failed: {e}"
 
+    if provider == BEDROCK and response.status_code == 403:
+        # AWS answers 403 both for a key it does not recognize and for a good
+        # one whose IAM identity may not list models, so name both.
+        return False, (
+            f"{label} refused the request. Either the API key is wrong or "
+            f"expired (check it in Settings, or in {_ENV_KEYS[provider]}), or "
+            f"its IAM identity lacks bedrock:ListFoundationModels."
+        )
     if response.status_code in (401, 403):
         return False, (
             f"{label} rejected the API key. Check it in Settings, or in "
@@ -433,6 +493,7 @@ PROVIDER_LABELS = {
     ANTHROPIC: "Anthropic (Claude)",
     GEMINI: "Google Gemini",
     OPENCODE: "OpenCode Zen",
+    BEDROCK: "Amazon Bedrock",
 }
 
 
@@ -452,6 +513,8 @@ def default_base_url(provider: str) -> str:
         return GEMINI_BASE_URL
     if provider == OPENCODE:
         return OPENCODE_BASE_URL
+    if provider == BEDROCK:
+        return _bedrock_base_url()
     return ANTHROPIC_BASE_URL
 
 
