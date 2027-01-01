@@ -1,10 +1,22 @@
 # Locus
 
-Cross-tool context for people with IT jobs.
+**An AI teammate that takes a software ticket from assigned to tested and done.**
 
-Slack holds the discussion, Jira holds the requirement, GitHub holds the code — and nothing joins them. Locus does. It connects your workplace tools, runs entirely on **local models**, and stitches the scattered facets of a work item back together.
+Slack holds the discussion, Jira holds the requirement, GitHub holds the code, and nothing joins them. Once the code is written, a ticket still waits for review, goes back and forth, gets merged, and is called done before anyone has tested it. Locus carries it the whole way: it gathers the context, reviews the change against what was asked, tracks each review round, briefs the testers, and closes or reopens the ticket on their reply.
 
-No cloud LLM. No API keys. Your source diffs and private Slack threads never leave your machine.
+You write the code, or you hand the ticket to a coding agent. Either way a person approves the change and a person confirms that it works.
+
+By default every model that reads your code runs on your own hardware, and nothing it reads leaves the machine. A hosted provider, including Amazon Bedrock, is a setting you choose.
+
+![The Locus board: each ticket and the stage it has reached](docs/screenshots/board.png)
+
+| The whole story of a ticket | Confirmed findings, kept apart from AI opinion |
+|---|---|
+| ![Message log](docs/screenshots/messages.png) | ![Analysis](docs/screenshots/findings.png) |
+
+*Real screenshots, with sample tickets.*
+
+**[Pitch deck](https://github.com/nakultt/locus/blob/pitch-deck/docs/pitch/hackathon/Locus-pitch-deck.pdf)** · [Setup](#setup) · [Architecture](#architecture) · [Known limitations](#known-limitations)
 
 ---
 
@@ -81,8 +93,13 @@ If you would rather use a hosted model, choose the provider under **Settings →
 backend** and paste that provider's key there. Locus then sends *those same automatic passes* —
 every diff, Slack thread and ticket they read — to that provider, so the sentence above stops
 being true for your install; the panel names the active provider for exactly that reason.
-`anthropic` needs `uv sync --extra hosted`; OpenAI and Gemini speak the OpenAI wire format and
-need nothing extra.
+`anthropic` needs `uv sync --extra hosted`; OpenAI, Gemini and Amazon Bedrock speak the OpenAI
+wire format and need nothing extra.
+
+**Amazon Bedrock** takes a [Bedrock API key](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html)
+rather than an IAM access key pair. It defaults to GPT OSS 20B (fast) and 120B (smart) in
+`us-east-1`; set `AWS_REGION`, or edit the region inside the endpoint, to run somewhere else such as
+`ap-south-1`. Any Bedrock model that supports Chat Completions on `bedrock-runtime` works as a model id.
 
 Everything about the backend is configuration rather than code: the **endpoint is editable for
 every provider**, not only the local one, so a self-hosted vLLM or Ollama server, a LiteLLM or
@@ -744,10 +761,10 @@ Natural language is handled by `dateparser`: "next Tuesday 10:30", "Friday morni
 Worth reading before deploying anywhere real.
 
 - **The scheduler reads only the primary calendar.** Secondary and shared calendars are ignored, so a conflict on one of those will not be seen.
-- The PR agent has not been run end to end against a live GitHub webhook. Component logic is unit-tested; the Jira and Slack response-shape handling is written against the documented APIs but unverified with real credentials.
+- **Live coverage is two runs, not a track record.** Autonomous mode has gone end to end twice against real GitHub, Slack, Gmail and Google Docs: ticket assigned, code written, a round of requested changes, merge, and a tester's sign-off. Both used GitHub issues on one account. Jira and Linear are written against their documented APIs and have not been run live, and neither has Amazon Bedrock.
 - Gitleaks is optional and not bundled. Install with `brew install gitleaks` on macOS, or `go install github.com/zricethezav/gitleaks/v8@latest` anywhere; without it, committed-secret detection is skipped.
 - **Multi-instance deployment is guarded but not proven.** The job claim is an atomic conditional UPDATE, and all three sweeps — auto-merge, the Gmail poller and the calendar agent — take Postgres advisory locks (`app/core/locks.py`), so duplicate outward messages are prevented by construction rather than by there being one process. It has not been run multi-instance in anger.
-- **Autonomous mode has not been measured on real tickets.** Whether it is any good depends entirely on how well OpenCode does with the brief, and that is the product risk; the phases around it are plumbing. Measure it before promising the mode to anyone.
+- **The AI code review raises false alarms.** In those two runs, all five of its top-priority findings were wrong, which is why review findings never block a merge. Autonomous mode has not been measured on a real team's tickets; measure it before promising it to anyone.
 - **OpenCode's CLI will move.** `LOCUS_OPENCODE_CMD` is a template for that reason. Pin the exact invocation against your installed version and record which version it was pinned against.
 
 ---

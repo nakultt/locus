@@ -25,6 +25,10 @@ def clean_env(monkeypatch):
         "GOOGLE_API_KEY",
         "OPENCODE_API_KEY",
         "OPENCODE_BASE_URL",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "BEDROCK_BASE_URL",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -307,6 +311,126 @@ def test_an_unknown_provider_from_a_user_falls_back_to_local():
     assert llm._provider() == llm.LOCAL
 
 
+class TestBedrock:
+    """
+    Amazon Bedrock, through its OpenAI-compatible runtime endpoint.
+
+    Same wire format as OpenAI with three differences, each of which fails
+    quietly if missed: the endpoint carries the AWS region, the runtime host
+    has no `GET /models`, and the open-weight models can write their reasoning
+    into the answer itself.
+    """
+
+    class _Client:
+        """Records the health check's request and answers with one status."""
+
+        def __init__(self, status_code, calls):
+            self.status_code = status_code
+            self.calls = calls
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, **kwargs):
+            self.calls.append((url, kwargs.get("headers", {})))
+            return self
+
+    def _check(self, monkeypatch, status_code):
+        import asyncio
+
+        calls = []
+        monkeypatch.setattr(
+            llm.httpx, "AsyncClient", lambda **kw: self._Client(status_code, calls)
+        )
+        available, message = asyncio.run(llm.check_llm_available())
+        return available, message, calls
+
+    def test_binds_the_runtime_endpoint(self, monkeypatch):
+        monkeypatch.setenv("LLM_PROVIDER", "bedrock")
+        monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "bedrock-test")
+
+        model = llm.get_llm(smart_mode=True)
+
+        assert model.openai_api_base == (
+            "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"
+        )
+        assert model.model_name == "openai.gpt-oss-120b-1:0"
+        # GPT OSS has no Responses API on this host, only chat completions.
+        assert not model.use_responses_api
+
+    def test_aliases_resolve(self, monkeypatch):
+        for alias in ("aws", "amazon-bedrock", "aws-bedrock", "Bedrock"):
+            monkeypatch.setenv("LLM_PROVIDER", alias)
+            assert llm._provider() == llm.BEDROCK
+
+    def test_the_region_comes_from_the_usual_aws_variables(self, monkeypatch):
+        monkeypatch.setenv("AWS_DEFAULT_REGION", "eu-west-1")
+        assert "bedrock-runtime.eu-west-1." in llm._base_url(llm.BEDROCK)
+
+        monkeypatch.setenv("AWS_REGION", "ap-south-1")
+        assert "bedrock-runtime.ap-south-1." in llm._base_url(llm.BEDROCK)
+        # The form's placeholder has to name the endpoint a run will use.
+        assert llm.default_base_url(llm.BEDROCK) == llm._base_url(llm.BEDROCK)
+
+    def test_without_a_key_names_the_variable(self, monkeypatch):
+        monkeypatch.setenv("LLM_PROVIDER", "bedrock")
+        with pytest.raises(llm.LLMUnavailableError) as excinfo:
+            llm.get_llm()
+        assert "AWS_BEARER_TOKEN_BEDROCK" in str(excinfo.value)
+
+    def test_the_check_asks_the_control_plane_in_the_same_region(self, monkeypatch):
+        """
+        `bedrock-runtime` does not implement `GET /models`. Asking it anyway
+        would report a working key as a broken provider.
+        """
+        _bind(
+            provider="bedrock",
+            api_key="bedrock-test",
+            base_url="https://bedrock-runtime.ap-south-1.amazonaws.com/openai/v1",
+        )
+
+        available, message, calls = self._check(monkeypatch, 200)
+
+        assert available is True
+        assert calls == [
+            (
+                "https://bedrock.ap-south-1.amazonaws.com/foundation-models",
+                {"Authorization": "Bearer bedrock-test"},
+            )
+        ]
+        assert "Amazon Bedrock is reachable" in message
+
+    def test_another_endpoint_is_asked_for_its_own_models(self, monkeypatch):
+        """`bedrock-mantle` and a gateway do serve `/models`."""
+        _bind(
+            provider="bedrock",
+            api_key="bedrock-test",
+            base_url="https://bedrock-mantle.us-east-1.api.aws/v1",
+        )
+
+        _, _, calls = self._check(monkeypatch, 200)
+
+        assert calls[0][0] == "https://bedrock-mantle.us-east-1.api.aws/v1/models"
+
+    def test_a_refusal_names_the_permission_as_well_as_the_key(self, monkeypatch):
+        """AWS answers 403 for a bad key and for a good one lacking the action."""
+        _bind(provider="bedrock", api_key="bedrock-test")
+
+        available, message, _ = self._check(monkeypatch, 403)
+
+        assert available is False
+        assert "bedrock:ListFoundationModels" in message
+
+    def test_it_is_offered_in_settings_as_a_hosted_provider(self):
+        [entry] = [p for p in llm.available_providers() if p["id"] == "bedrock"]
+        assert entry["label"] == "Amazon Bedrock"
+        assert entry["is_local"] is False
+        assert entry["needs_key"] is True
+
+
 class TestTheBindingCannotBeMissed:
     """
     `get_integration_configs` binds the user's model backend, and is the only
@@ -420,6 +544,17 @@ class TestMessageTextHandlesBlockContent:
         ])
 
         assert llm.message_text(response) == '{"verdict": "broken"}'
+
+    def test_inline_reasoning_is_dropped(self):
+        """GPT OSS on Bedrock can put its reasoning ahead of the answer."""
+        assert llm.message_text(
+            self._Response('<reasoning>looks {broken}</reasoning>{"verdict": "broken"}')
+        ) == '{"verdict": "broken"}'
+
+    def test_a_reasoning_tag_inside_an_answer_is_kept(self):
+        """Only a leading block is scratchpad; a review may quote the tag."""
+        text = "The prompt emits <reasoning>x</reasoning> twice."
+        assert llm.message_text(self._Response(text)) == text
 
     def test_several_text_blocks_are_joined(self):
         response = self._Response([

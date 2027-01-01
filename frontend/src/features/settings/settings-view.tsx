@@ -415,12 +415,20 @@ function ModelBackendPanel({
   }, []);
 
   useEffect(() => {
+    // A load that was superseded must not land: applying it resets the form, so
+    // a late one discards the provider somebody has just picked.
+    let current = true;
     fetchLLMConfig()
-      .then(apply)
+      .then((next) => {
+        if (current) apply(next);
+      })
       .catch(() => {
         // The status notice above already reports an unreachable backend;
         // a second error here would say the same thing twice.
       });
+    return () => {
+      current = false;
+    };
   }, [apply]);
 
   const selected = config?.providers.find((p) => p.id === provider);
@@ -588,7 +596,11 @@ function ModelBackendPanel({
               <Field
                 label="Endpoint"
                 htmlFor="llm-base-url"
-                hint="Blank uses the default shown. Point this at your own gateway — LiteLLM, OpenRouter, an Azure deployment — when you have one."
+                hint={
+                  provider === "bedrock"
+                    ? "Blank uses the default shown. The AWS region is part of the address — change it there to run in another one, such as ap-south-1."
+                    : "Blank uses the default shown. Point this at your own gateway — LiteLLM, OpenRouter, an Azure deployment — when you have one."
+                }
               >
                 <Input
                   id="llm-base-url"
