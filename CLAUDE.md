@@ -356,6 +356,17 @@ The timeline is read at export time, which is before this run's own outward mess
 that is why the review request and the QA brief carry the link rather than the document
 carrying them. `tests/test_full_report.py` pins it.
 
+**The report's styling travels beside the text, never inside it.** `styled_doc.StyledDoc` holds
+plain lines plus what each part is, and turns that into Docs range requests. Four rules. The
+renderer assigns a colour; nothing reads the text to decide one, because a marker is Locus's own
+claim and a Slack message saying "[failed]" must not be able to wear it. Ranges are counted in
+UTF-16 units over text already stripped of what Docs drops on insert, or every later marker lands
+on the wrong words. Old styling is cleared first, since the document is rewritten in place and
+inserted text inherits what was there. And a 400 is retried as text alone: text and styling share
+one atomic batch, so one refused style would otherwise cost the record. The "at a glance" block
+counts rows and copies states, and has no overall verdict on purpose. `tests/test_styled_doc.py`
+and `tests/test_docs_export.py` pin it.
+
 **Google access tokens are refreshed, never read raw.** A Google access token lives an hour;
 the refresh token beside it lives until revoked. Every loop here runs indefinitely, so reading
 `credentials["access_token"]` directly worked for exactly one hour after the user connected the
@@ -847,6 +858,12 @@ the denylist is enforced on the diff after the run. They never consulted where t
 from, which is exactly what makes it safe for it to come from a form: an account pointing its
 root at the tree holding `ENCRYPTION_KEY` gets the same named configuration error that setting
 `LOCUS_CODE_ROOT` there has always produced.
+
+**The folder picker lists folders on the backend's machine, because a browser will not say where a
+folder is.** `GET /api/settings/folders` returns folder names and nothing else, and picking only
+fills in the same text box, so the checks above still run. Network paths are refused before they
+touch the disk: opening `\\host\share` makes Windows sign in to a host the caller chose.
+`tests/test_folder_browser.py` pins it.
 
 **The calendar loop ticks on its own clock; the sweep interval is per user.** There is one loop,
 so a per-account interval cannot be a per-account sleep. `calendar_agent` ticks every

@@ -549,6 +549,29 @@ class IntegrationHealthEntry(BaseModel):
     last_error: str | None = None
 
 
+class FolderEntry(BaseModel):
+    """One folder on the machine running Locus."""
+    model_config = ConfigDict(from_attributes=True)
+
+    name: str
+    path: str
+
+
+class FolderListing(BaseModel):
+    """What the folder picker draws: one folder and the folders inside it."""
+    model_config = ConfigDict(from_attributes=True)
+
+    path: str
+    parent: str | None = Field(None, description="Null at the top of a drive")
+    folders: list[FolderEntry] = []
+    roots: list[FolderEntry] = Field(
+        default_factory=list, description="Home, and each drive on Windows"
+    )
+    truncated: bool = Field(
+        False, description="True when there were too many folders to list them all"
+    )
+
+
 class FindingDeltaSummary(BaseModel):
     """
     What moved between the previous analysis of a pull request and this one.

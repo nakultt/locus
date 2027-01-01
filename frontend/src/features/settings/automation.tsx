@@ -64,6 +64,7 @@ import {
   Skeleton,
 } from "@/components/ui/surface";
 import { useToast } from "@/components/ui/toast";
+import { FolderField } from "@/features/settings/folder-field";
 import { cn } from "@/lib/utils";
 
 /**
@@ -1538,34 +1539,22 @@ export function RepositorySettings() {
           title="Where your code lives"
           description="Only needed for the coding agent. It always works on a separate copy, never in your own folder."
         >
-          <Field
+          <FolderField
+            id="rt-code-root"
             label="Folder with your repositories"
-            htmlFor="rt-code-root"
             hint="The agent looks for each repo inside this folder."
-          >
-            <Input
-              id="rt-code-root"
-              className="font-mono text-xs"
-              placeholder={resolved?.code_root || "E:/Github"}
-              value={values.code_root ?? ""}
-              onChange={(e) => set("code_root", e.target.value || null)}
-              spellCheck={false}
-            />
-          </Field>
-          <Field
+            placeholder={resolved?.code_root || "E:/Github"}
+            value={values.code_root ?? ""}
+            onChange={(path) => set("code_root", path)}
+          />
+          <FolderField
+            id="rt-ws-root"
             label="Scratch folder"
-            htmlFor="rt-ws-root"
             hint="Where the agent's temporary copies go. Blank uses the system temp folder."
-          >
-            <Input
-              id="rt-ws-root"
-              className="font-mono text-xs"
-              placeholder={resolved?.workspace_root || "system temp"}
-              value={values.workspace_root ?? ""}
-              onChange={(e) => set("workspace_root", e.target.value || null)}
-              spellCheck={false}
-            />
-          </Field>
+            placeholder={resolved?.workspace_root || "system temp"}
+            value={values.workspace_root ?? ""}
+            onChange={(path) => set("workspace_root", path)}
+          />
           <div className="grid gap-4 sm:grid-cols-2">
             <Field
               label="Work directly in my folder"

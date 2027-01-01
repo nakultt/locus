@@ -13,13 +13,14 @@ No endpoint returns a stored key -- only whether one is set. That is why
 read the key back must be able to save the rest without erasing it.
 """
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app import crud, models, schemas
 from app.core.database import get_db
 from app.core.dependencies import get_current_user
 from app.services import integration_health
+from app.services.authoring import folders
 from app.services.chat import llm_config
 from app.services.chat.llm import (
     available_providers,
@@ -246,3 +247,26 @@ async def integration_health_status(
         schemas.IntegrationHealthEntry(**entry)
         for entry in integration_health.summary(db, owner_id=current_user.id)
     ]
+
+
+@router.get(
+    "/folders",
+    response_model=schemas.FolderListing,
+    summary="Folders on the machine running Locus, for the folder picker",
+)
+def list_folders(
+    path: str | None = None,
+    current_user: models.User = Depends(get_current_user),
+) -> schemas.FolderListing:
+    """
+    The folders inside `path`, or inside the home folder when it is blank.
+
+    Not `async`, so FastAPI runs it on a worker thread: a sleeping disk or a
+    mapped drive can take seconds to answer, and the event loop is shared with
+    every background loop.
+    """
+    try:
+        listing = folders.browse(path)
+    except folders.FolderError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return schemas.FolderListing.model_validate(listing)

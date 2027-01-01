@@ -129,6 +129,18 @@ class TestBrokenScanNeverReadsAsClean:
         assert "No issues raised." not in body
         assert "did not complete" in body
 
+    def test_a_scan_that_crashed_outright_is_not_a_clean_one(self):
+        """
+        The prefixes named each scanner but not the scan around them, so a
+        scan that raised as a whole printed "No issues detected".
+        """
+        body = pr_agent.render_pr_comment(
+            _result(errors=["Security scan failed: 502"])
+        )
+
+        assert "No issues detected" not in body
+        assert "did not complete" in body
+
     def test_findings_plus_a_failed_pass_are_marked_incomplete(self):
         """
         The more dangerous case: a partial list reads as a complete one, and
@@ -535,7 +547,10 @@ class TestSuggestedFixRendersInTheReport:
 
     def _render(self, finding):
         from app.services.pipeline import full_report
-        return "\n".join(full_report._render_fix(finding.suggested_fix))
+        from app.services.pipeline.styled_doc import StyledDoc
+        out = StyledDoc()
+        full_report._render_fix(out, finding.suggested_fix)
+        return out.text
 
     def test_renders_a_replacement_without_raising(self):
         from app import schemas

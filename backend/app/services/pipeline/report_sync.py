@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 
 from app import models, schemas
 from app.services.pipeline import comms_log, work_item
+from app.services.pipeline.styled_doc import Para, StyledDoc, link, strong
 
 logger = logging.getLogger(__name__)
 
@@ -299,7 +300,7 @@ def _ticket_brief(
     priority: str | None,
     description: str | None,
     events: list,
-) -> str:
+) -> StyledDoc:
     """
     The document body for work that has no pull request yet.
 
@@ -312,55 +313,49 @@ def _ticket_brief(
     the requirement as the person who filed it stated it, and whatever has
     already been said about it.
     """
-    heading = f"{key} — {title}"
-    lines: list[str] = [
-        heading,
-        "=" * min(len(heading), 78),
-        "",
-    ]
+    out = StyledDoc()
+    out.append(f"{key} — {title}", para=Para.TITLE)
 
     meta = [d for d in (status, assignee, priority) if d]
     if meta:
-        lines.append(" · ".join(meta))
+        out.append(" · ".join(meta))
     if url:
-        lines.append(url)
-    lines.append("")
+        out.append(link(url))
+    out.gap()
 
-    lines.append("DESCRIPTION")
-    lines.append("-" * 40)
+    out.append("DESCRIPTION", para=Para.SECTION)
     if description and description.strip():
-        lines.append(description.strip())
+        out.append(description.strip())
     else:
         # Said plainly rather than left blank: an empty section reads as a
         # failure to fetch, where this is a fact about the ticket.
-        lines.append("The ticket has no description.")
-    lines.append("")
+        out.append("The ticket has no description.")
+    out.gap()
 
     discussion = [
         e for e in events
         if e.channel == "slack" and e.direction == "received" and e.body
     ]
     if discussion:
-        lines.append("DISCUSSION SO FAR")
-        lines.append("-" * 40)
+        out.append("DISCUSSION SO FAR", para=Para.SECTION)
         for event in discussion:
             who = event.participant or "someone"
             where = f"#{event.target}" if event.target else "slack"
-            lines.append(f"{who} in {where}:")
+            out.append(strong(f"{who} in {where}:"))
             for line in event.body.strip().splitlines():
-                lines.append(f"  {line}")
+                out.append(f"  {line}", para=Para.QUOTE)
             if event.permalink:
-                lines.append(f"  {event.permalink}")
-            lines.append("")
+                out.append("  ", link(event.permalink))
+            out.gap()
 
-    lines.append("")
-    lines.append(
+    out.append(
         "No pull request has been opened for this work yet. This document is "
         "rewritten in place as the work moves -- the analysis, the review "
-        "rounds, and the testing outcome are added here as they happen."
+        "rounds, and the testing outcome are added here as they happen.",
+        para=Para.NOTE,
     )
 
-    return "\n".join(lines)
+    return out
 
 
 async def ensure_for_ticket(
