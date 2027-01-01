@@ -1210,6 +1210,29 @@ export async function getAgentRuntime(): Promise<AgentRuntimeResolved> {
   return apiRequest<AgentRuntimeResolved>("/webhooks/agent-runtime");
 }
 
+export interface FolderEntry {
+  name: string;
+  path: string;
+}
+
+/** One folder on the machine running Locus, and the folders inside it. */
+export interface FolderListing {
+  path: string;
+  /** Null at the top of a drive. */
+  parent: string | null;
+  folders: FolderEntry[];
+  /** Home, and each drive on Windows. */
+  roots: FolderEntry[];
+  truncated: boolean;
+}
+
+/** Lists folders for the folder picker. A blank path starts at home. */
+export async function browseFolders(path: string): Promise<FolderListing> {
+  return apiRequest<FolderListing>(
+    `/api/settings/folders?path=${encodeURIComponent(path)}`
+  );
+}
+
 export interface PRAgentDefaults extends AuthoringSettings, AgentRuntimeSettings {
   slack_channel?: string | null;
   export_to_docs: boolean;
