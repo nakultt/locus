@@ -1,0 +1,9 @@
+# An allowlist: the build context is the repo root, which holds far more than this.
+*
+!package.json
+!bun.lock
+!bunfig.toml
+!frontend
+**/node_modules
+**/.next
+**/.env*

@@ -1,0 +1,9 @@
+# An allowlist, so a secret or a local database can never reach an image layer.
+*
+!pyproject.toml
+!uv.lock
+!main.py
+!app
+!migrations
+**/__pycache__
+**/.env*
