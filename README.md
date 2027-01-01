@@ -549,6 +549,10 @@ Resolution for `owner/name`, first hit wins: the repo's `source_path`, then
 `<LOCUS_CODE_ROOT>/<name>`, then `<LOCUS_CODE_ROOT>/<owner>/<name>`, then a fresh clone into the
 workspace root.
 
+Both roots can be typed or picked with **Browse** under **Settings → Repositories → Where your code
+lives**. The picker shows folders on the machine running Locus, which any signed-in account can
+list.
+
 Three checks before a resolved path is used, each refusing with a named error:
 
 1. **It is a git repository.** Otherwise it is a configuration error, reported as one.
@@ -694,6 +698,7 @@ namespaces never compare equal, so mention matching silently never fires without
 | `POST` | `/api/chat/stream` | Same, with SSE task updates |
 | `GET` | `/api/conversations` | Conversation list |
 | `GET` | `/api/settings/llm` | Local model readiness |
+| `GET` | `/api/settings/folders` | Folder names on the machine running Locus, for the folder picker |
 | `GET` | `/api/schedule/conflicts` | Double-bookings in the next two weeks |
 | `POST` | `/api/schedule/plan` | What would move to fit a new event (writes nothing) |
 | `POST` | `/api/schedule/apply` | Apply a reviewed plan |
