@@ -50,6 +50,11 @@ function eyebrow(s, text, x, y, w, color) {
   });
 }
 
+/** Which judging criterion the slide answers, above its title. */
+function tag(s, text, dark) {
+  eyebrow(s, text, 0.75, 0.34, 6, dark ? C.kraft : C.coral);
+}
+
 /** Slide title. Says the point, not the topic. */
 function title(s, text, opts = {}) {
   s.addText(text, {
@@ -128,4 +133,4 @@ function miniStat(s, x, y, w, value, label) {
   });
 }
 
-module.exports = { card, darkCard, chip, eyebrow, title, sub, takeaway, stat, miniStat, chartBase, shadow };
+module.exports = { card, darkCard, chip, eyebrow, tag, title, sub, takeaway, stat, miniStat, chartBase, shadow };
