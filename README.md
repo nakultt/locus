@@ -202,6 +202,22 @@ Or both halves together, from the repo root:
 bun install && bun run dev
 ```
 
+### Docker
+
+To keep Locus running on a server, fill in `backend/.env` and start both halves from the repo root:
+
+```bash
+docker compose up -d --build
+```
+
+They restart after a crash or a reboot, and `git pull && docker compose up -d --build` updates them. Three differences from running it directly:
+
+- **Both ports are bound to loopback.** From another machine, use an SSH tunnel (`ssh -N -L 3000:localhost:3000 -L 8000:localhost:8000 user@server`) and open `http://localhost:3000`. Sign-up is open and an account can configure shell commands that run in the backend, so do not publish port 8000 to the internet.
+- **`127.0.0.1` is the container, not the host.** A model server on the host's loopback is unreachable, so choose a hosted provider or an address the container can reach.
+- **No coding agent is installed,** so autonomous authoring is off.
+
+To serve it under other addresses, set `LOCUS_WEB_URL` and `LOCUS_API_URL` in the shell or a root `.env` and rebuild: the API address is compiled into the frontend.
+
 ### Checks
 
 ```bash

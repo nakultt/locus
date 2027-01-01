@@ -14,3 +14,8 @@ Procfile text eol=lf
 *.jpg binary
 *.svg text
 *.ico binary
+
+# Built and run inside Linux containers.
+Dockerfile text eol=lf
+.dockerignore text eol=lf
+*.dockerignore text eol=lf

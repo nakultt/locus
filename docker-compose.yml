@@ -1,0 +1,58 @@
+# The whole of Locus: `docker compose up -d` from the repo root.
+#
+# Needs backend/.env (copy backend/.env.example). Both ports are published on
+# loopback only. /auth/signup is open, and an account can configure shell
+# commands that run in the backend, so do not publish port 8000 to the internet.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
+
+services:
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      # Mounted rather than passed as `env_file`, which would expand any `$` in
+      # a password. The app reads it the same way it does outside Docker.
+      - type: bind
+        source: ./backend/.env
+        target: /app/.env
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      # These win over backend/.env, whose values describe a developer's machine.
+      HOST: 0.0.0.0
+      PORT: "8000"
+      RELOAD: "false"
+      ENV: production
+      FRONTEND_URL: ${LOCUS_WEB_URL:-http://localhost:3000}
+      CORS_ORIGINS: ${LOCUS_WEB_URL:-http://localhost:3000}
+      # No coding agent is installed in the image.
+      LOCUS_AUTHORING_DRIVER: none
+      LOCUS_WORKSPACE_ROOT: /tmp/locus-workspaces
+    healthcheck:
+      test: [CMD, .venv/bin/python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+      interval: 60s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+    logging: *logging
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${LOCUS_API_URL:-http://localhost:8000}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - backend
+    logging: *logging
