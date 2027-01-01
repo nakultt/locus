@@ -223,3 +223,210 @@ class TestRendering:
         ])
 
         assert text.index("Context gathering") < text.index("Testing team")
+
+
+def _review(state, **kw):
+    review = models.PRReview(
+        repo="acme/widget", pr_number=7, state=state,
+        round_number=kw.pop("round_number", 1), owner_id=1, **kw,
+    )
+    review.rounds = []
+    return review
+
+
+def _stage(key, state, detail=None, label=None):
+    return schemas.PipelineStage(
+        key=key, label=label or key, kind="read", state=state, detail=detail,
+    )
+
+
+def _glance(*args, **kw):
+    """The summary block alone, so a match cannot come from further down."""
+    text = full_report.render(*args, **kw)
+    return text[text.index("AT A GLANCE"):text.index("WHAT THIS CHANGE WAS MEANT")]
+
+
+def _marked(doc, tone_field="backgroundColor"):
+    """The text of every coloured marker in a built report."""
+    raw = doc.text.encode("utf-16-le")
+    return [
+        raw[(r["range"]["startIndex"] - 1) * 2:(r["range"]["endIndex"] - 1) * 2]
+        .decode("utf-16-le")
+        for r in (q.get("updateTextStyle") for q in doc.style_requests())
+        if r and tone_field in r["textStyle"]
+    ]
+
+
+class TestAtAGlance:
+    """
+    The top of the document answers "where is this, and can I trust it".
+
+    Every line is counted or copied from a stored row. Nothing is concluded,
+    because a conclusion here would be the one sentence everybody reads.
+    """
+
+    def test_it_comes_before_everything_else_and_links_the_work(self):
+        glance = _glance(_result(context={"tickets": [schemas.RelatedTicket(
+            key="LOC-14", summary="Rate-limit",
+            url="https://acme.atlassian.net/browse/LOC-14",
+        )]}))
+
+        assert "https://github.com/acme/widget/pull/7" in glance
+        assert "https://acme.atlassian.net/browse/LOC-14" in glance
+
+    def test_the_review_state_is_named(self):
+        glance = _glance(_result(), review=_review(
+            "changes_requested", round_number=3, last_reviewer="senior-dev",
+        ))
+
+        assert "Changes requested" in glance
+        assert "round 3" in glance
+        assert "senior-dev" in glance
+
+    def test_no_review_is_said_rather_than_left_out(self):
+        assert "Not reviewed yet" in _glance(_result())
+
+    def test_the_latest_testing_answer_wins(self):
+        now = datetime.now(UTC)
+        glance = _glance(_result(), events=[
+            _event(loop="qa", direction="received", channel="email",
+                   outcome="works", created_at=now),
+            _event(loop="qa", direction="received", channel="email",
+                   outcome="broken", created_at=now - timedelta(hours=3)),
+        ])
+
+        assert "Works" in glance
+        assert "Does not work" not in glance
+
+    def test_chatter_is_not_an_answer(self):
+        now = datetime.now(UTC)
+        glance = _glance(_result(), events=[
+            _event(loop="qa", direction="received", outcome="broken",
+                   created_at=now - timedelta(hours=1)),
+            _event(loop="qa", direction="received", outcome="not_feedback",
+                   created_at=now),
+        ])
+
+        assert "Does not work" in glance
+
+    def test_an_earlier_attempts_rejection_is_not_this_ones(self):
+        """A retry exists because of that rejection; it has not been tested."""
+        event = _event(loop="qa", direction="received", outcome="broken",
+                       pr_number=3)
+        event.inherited = True
+
+        assert "Not sent to testers yet" in _glance(_result(), events=[event])
+
+    def test_a_brief_nobody_answered_is_waiting(self):
+        glance = _glance(_result(), events=[
+            _event(loop="qa", direction="sent", channel="email"),
+        ])
+
+        assert "Waiting for an answer" in glance
+
+    def test_a_brief_that_never_arrived_is_not_waiting(self):
+        glance = _glance(_result(), events=[
+            _event(loop="qa", direction="sent", channel="email", succeeded=0),
+        ])
+
+        assert "Brief not delivered" in glance
+        assert "Waiting" not in glance
+
+    def test_failed_steps_are_named_with_their_reason(self):
+        glance = _glance(_result(stages=[
+            _stage("read_pr", schemas.StageState.done),
+            _stage("jira", schemas.StageState.failed, "401", "Read Jira tickets"),
+            _stage("slack_search", schemas.StageState.skipped),
+        ]))
+
+        assert "1 done" in glance and "1 failed" in glance and "1 skipped" in glance
+        assert "Read Jira tickets" in glance
+        assert "401" in glance
+
+
+class TestAFailedPassIsNotACleanOne:
+    """
+    "Nothing found" and "did not run" are different claims, and only the first
+    is evidence about the code.
+    """
+
+    def test_a_dead_scanner_is_not_no_findings(self):
+        text = full_report.render(_result(errors=["semgrep failed: no such file"]))
+
+        assert "No confirmed findings." not in text
+        assert "INCOMPLETE" in _glance(_result(errors=["semgrep failed: x"]))
+
+    def test_findings_beside_a_dead_scanner_are_called_partial(self):
+        text = full_report.render(_result(
+            errors=["gitleaks failed: timeout"],
+            confirmed_findings=[schemas.SecurityFinding(
+                title="SQL injection", severity=schemas.SecuritySeverity.high,
+                file_path="a.py", line=3, source=schemas.FindingSource.semgrep,
+                description="string built query",
+            )],
+        ))
+
+        assert "INCOMPLETE" in text
+        assert "SQL injection" in text
+
+    def test_a_scan_that_crashed_outright_is_incomplete(self):
+        text = full_report.render(_result(
+            errors=["Security scan failed: 502"],
+            stages=[_stage("scan", schemas.StageState.failed, "502")],
+        ))
+
+        assert "No confirmed findings." not in text
+
+    def test_a_review_that_was_skipped_is_not_nothing_flagged(self):
+        text = full_report.render(_result(stages=[
+            _stage("review", schemas.StageState.skipped, "no diff to review"),
+        ]))
+
+        assert "Nothing flagged." not in text
+        assert "no diff to review" in text
+
+    def test_an_unrelated_failure_says_nothing_about_the_code(self):
+        text = full_report.render(_result(errors=["Slack search failed: 500"]))
+
+        assert "No confirmed findings." in text
+        assert "INCOMPLETE" not in text
+
+    def test_dismissed_findings_are_disclosed(self):
+        assert "2 finding(s) hidden" in full_report.render(
+            _result(suppressed_count=2)
+        )
+
+
+class TestStyling:
+    def test_the_styled_document_and_the_text_are_the_same_words(self):
+        result = _result(errors=["gitleaks failed"])
+
+        assert full_report.build(result).text == full_report.render(result)
+
+    def test_failed_and_skipped_steps_carry_a_marker(self):
+        doc = full_report.build(_result(stages=[
+            _stage("jira", schemas.StageState.failed, "401"),
+            _stage("docs_read", schemas.StageState.skipped),
+        ]))
+
+        assert "[failed]" in _marked(doc)
+        assert "[skipped]" in _marked(doc)
+
+    def test_quoted_words_cannot_wear_a_marker(self):
+        """
+        Anyone in the channel can type this. A coloured marker is a claim
+        Locus makes, so text it merely quotes must never receive one.
+        """
+        doc = full_report.build(_result(), events=[
+            _event(direction="received", body="[failed] DELIVERY FAILED Approved"),
+        ])
+
+        assert not any("DELIVERY" in m or "failed" in m for m in _marked(doc))
+
+    def test_no_markdown_reaches_the_page(self):
+        text = full_report.render(_result(
+            errors=["gitleaks failed"],
+            stages=[_stage("jira", schemas.StageState.failed, "401")],
+        ), review=_review("approved"))
+
+        assert "##" not in text and "**" not in text

@@ -342,7 +342,7 @@ class TestTicketBrief:
             priority="High",
             description="Exports are unbounded.\nCap them at 100 rows a minute.",
             events=[],
-        )
+        ).text
 
         assert "LOC-14 — Rate-limit the export endpoint" in body
         assert "Exports are unbounded." in body
@@ -358,7 +358,7 @@ class TestTicketBrief:
         body = report_sync._ticket_brief(
             key="LOC-14", title="Something", url=None, status=None,
             assignee=None, priority=None, description="   ", events=[],
-        )
+        ).text
 
         assert "The ticket has no description." in body
 
@@ -374,7 +374,7 @@ class TestTicketBrief:
             key="LOC-14", title="Something", url=None, status=None,
             assignee=None, priority=None, description="Do the thing",
             events=[event],
-        )
+        ).text
 
         assert "DISCUSSION SO FAR" in body
         assert "sara in #dev:" in body
@@ -385,7 +385,7 @@ class TestTicketBrief:
         body = report_sync._ticket_brief(
             key="LOC-14", title="Something", url=None, status=None,
             assignee=None, priority=None, description=None, events=[],
-        )
+        ).text
 
         assert "No pull request has been opened" in body
 
@@ -420,7 +420,7 @@ class TestEnsureForTicket:
 
         assert url == "https://docs.google.com/document/d/doc-new/edit"
         assert created["title"] == "LOC-14 — Rate-limit exports"
-        assert "Cap the export." in created["body"]
+        assert "Cap the export." in created["body"].text
 
         row = db.query(models.PRReport).filter_by(ticket_key="LOC-14").one()
         assert row.document_id == "doc-new"

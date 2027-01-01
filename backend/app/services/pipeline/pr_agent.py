@@ -47,6 +47,11 @@ from app.services.pipeline import (
     suppression,
     work_item,
 )
+from app.services.pipeline.pass_errors import (
+    REVIEW_ERROR_PREFIXES,
+    SECURITY_ERROR_PREFIXES,
+    errors_for,
+)
 from app.services.pipeline.security_scan import (
     FIX_WORTHY_PRIORITIES,
     FIX_WORTHY_SEVERITIES,
@@ -54,6 +59,7 @@ from app.services.pipeline.security_scan import (
     scan_changes,
     suggest_fixes,
 )
+from app.services.pipeline.styled_doc import StyledDoc
 
 logger = logging.getLogger(__name__)
 
@@ -400,11 +406,57 @@ async def search_slack_threads(
     return threads[:MAX_SLACK_THREADS]
 
 
+async def _write_doc_body(
+    client: httpx.AsyncClient,
+    headers: dict,
+    document_id: str,
+    doc: StyledDoc,
+    *,
+    delete_to: int = 1,
+) -> httpx.Response:
+    """
+    Put a styled body into a document, replacing what is up to `delete_to`.
+
+    Text and styling go in one batch, which Docs applies entirely or not at
+    all: a reader never opens a document that is half rewritten, and no second
+    writer can move the text between the insert and the ranges that style it.
+
+    That also means one refused style would take the text down with it, so a
+    400 is retried as text alone. The styling is decoration; the record is the
+    reason the document exists.
+    """
+    content: list[dict] = []
+    # A document holding only its final newline has nothing to delete, and
+    # Docs rejects an empty range.
+    if delete_to > 1:
+        content.append({
+            "deleteContentRange": {
+                "range": {"startIndex": 1, "endIndex": delete_to}
+            }
+        })
+    content.append({"insertText": {"location": {"index": 1}, "text": doc.text}})
+
+    url = f"https://docs.googleapis.com/v1/documents/{document_id}:batchUpdate"
+    response = await client.post(
+        url, headers=headers,
+        json={"requests": content + doc.style_requests()},
+    )
+    if response.status_code == 400:
+        logger.warning(
+            "Google Docs refused the styled report for %s, writing it "
+            "unstyled: %s", document_id, response.text[:300],
+        )
+        response = await client.post(
+            url, headers=headers, json={"requests": content}
+        )
+    return response
+
+
 async def create_google_doc(
     docs_config: dict,
     *,
     title: str,
-    body: str,
+    body: StyledDoc,
     db=None,
     user_id: int | None = None,
 ) -> str | None:
@@ -443,15 +495,14 @@ async def create_google_doc(
         if not document_id:
             return None
 
-        await client.post(
-            f"https://docs.googleapis.com/v1/documents/{document_id}:batchUpdate",
-            headers=headers,
-            json={
-                "requests": [
-                    {"insertText": {"location": {"index": 1}, "text": body}}
-                ]
-            },
-        )
+        written = await _write_doc_body(client, headers, document_id, body)
+        if written.status_code != 200:
+            # Not raised: the document exists, and recording it is what lets
+            # the next event fill it in rather than create a second one.
+            logger.warning(
+                "Google Docs body write returned %s: %s",
+                written.status_code, written.text[:200],
+            )
 
     return document_id
 
@@ -527,8 +578,8 @@ async def export_to_google_doc(
     # what someone reads when they were not there: the requirement, the
     # discussion, both analysis passes, every review round, and every message
     # sent or received. Plain text because Docs stores text; Markdown headings
-    # would appear as literal `##`.
-    body = full_report.render(
+    # would appear as literal `##`, so the styling travels separately.
+    body = full_report.build(
         result,
         events=timeline_events,
         review=review_row,
@@ -585,25 +636,9 @@ async def export_to_google_doc(
                     f"{current.text[:200]}"
                 )
             else:
-                end = _document_end_index(current.json())
-                requests: list[dict] = []
-                # A document holding only its final newline has nothing to
-                # delete, and Docs rejects an empty range.
-                if end > 1:
-                    requests.append({
-                        "deleteContentRange": {
-                            "range": {"startIndex": 1, "endIndex": end}
-                        }
-                    })
-                requests.append(
-                    {"insertText": {"location": {"index": 1}, "text": body}}
-                )
-
-                updated = await client.post(
-                    f"https://docs.googleapis.com/v1/documents/{document_id}"
-                    f":batchUpdate",
-                    headers=headers,
-                    json={"requests": requests},
+                updated = await _write_doc_body(
+                    client, headers, document_id, body,
+                    delete_to=_document_end_index(current.json()),
                 )
                 if updated.status_code != 200:
                     raise RuntimeError(
@@ -634,15 +669,14 @@ async def export_to_google_doc(
         if not document_id:
             return None
 
-        await client.post(
-            f"https://docs.googleapis.com/v1/documents/{document_id}:batchUpdate",
-            headers=headers,
-            json={
-                "requests": [
-                    {"insertText": {"location": {"index": 1}, "text": body}}
-                ]
-            },
-        )
+        written = await _write_doc_body(client, headers, document_id, body)
+        if written.status_code != 200:
+            # Not raised: the document exists, and recording it is what lets
+            # the next event fill it in rather than create a second one.
+            logger.warning(
+                "Google Docs body write returned %s: %s",
+                written.status_code, written.text[:200],
+            )
 
     # Recorded so the next event rewrites this document instead of making
     # another one.
@@ -959,17 +993,6 @@ def work_item_keys_for(
     return list(ticket_keys) or [f"{repo}#{number}" for number in issue_numbers]
 
 
-# Which pipeline errors belong to which section of the comment. Matched on the
-# prefix each pass writes, so a pass that forgets to register here still shows
-# up in the notes rather than being silently attributed to the wrong section.
-_SECURITY_ERROR_PREFIXES = ("semgrep", "gitleaks", "llm review")
-_REVIEW_ERROR_PREFIXES = ("code review",)
-
-
-def _errors_for(errors: list[str], prefixes: tuple[str, ...]) -> list[str]:
-    return [e for e in errors if e.lower().startswith(prefixes)]
-
-
 def _incomplete_notice(
     heading: str, errors: list[str], has_findings: bool
 ) -> str:
@@ -1116,8 +1139,8 @@ def render_pr_comment(result: PRAnalysisResult) -> str:
     # code. Reporting the second when the first is true is what let a dead
     # scanner sit unnoticed: the headline said "No issues detected" while the
     # collapsed notes below said semgrep never ran.
-    security_errors = _errors_for(result.errors, _SECURITY_ERROR_PREFIXES)
-    review_errors = _errors_for(result.errors, _REVIEW_ERROR_PREFIXES)
+    security_errors = errors_for(result.errors, SECURITY_ERROR_PREFIXES)
+    review_errors = errors_for(result.errors, REVIEW_ERROR_PREFIXES)
 
     if security_errors:
         parts.append(_incomplete_notice(
