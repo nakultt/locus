@@ -97,6 +97,7 @@ class AgentRuntime:
     max_changed_files: int | None = None
     max_changed_lines: int | None = None
     max_open_prs: int | None = None
+    at_once: int | None = None
     agent_name: str | None = None
     agent_email: str | None = None
     code_root: str | None = None
@@ -322,6 +323,11 @@ def max_changed_lines(default: int = DEFAULT_MAX_CHANGED_LINES) -> int:
     ))
 
 
+def at_once(default: int = 2) -> int:
+    """How many work items one account's agent writes at the same time."""
+    return max(1, _resolve("at_once", "LOCUS_AUTHORING_AT_ONCE", default, _int))
+
+
 def max_open_prs(default: int = DEFAULT_MAX_OPEN_PRS) -> int:
     return int(_resolve(
         "max_open_prs", "LOCUS_MAX_OPEN_AUTONOMOUS_PRS", default, _int,
@@ -393,6 +399,7 @@ def from_row(row) -> AgentRuntime:
         max_changed_files=_int(row.max_changed_files),
         max_changed_lines=_int(row.max_changed_lines),
         max_open_prs=_int(row.max_open_autonomous_prs),
+        at_once=_int(row.authoring_at_once),
         agent_name=_text(row.agent_commit_name),
         agent_email=_text(row.agent_commit_email),
         code_root=_text(row.code_root),

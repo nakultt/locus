@@ -40,6 +40,8 @@ from app.services.pipeline import (
     comms_log,
     report_sync,
     review_flow,
+    task_progress,
+    task_summary,
     worklist,
 )
 from app.services.pipeline.agent_settings import resolve_settings
@@ -58,8 +60,11 @@ STAGE_LABELS: dict[schemas.TaskStage, str] = {
     schemas.TaskStage.changes_requested: "Changes requested",
     schemas.TaskStage.approved: "Approved",
     schemas.TaskStage.merged: "Merged",
+    schemas.TaskStage.staging: "Going to staging",
     schemas.TaskStage.testing: "With the testing team",
     schemas.TaskStage.done: "Signed off",
+    schemas.TaskStage.deploying: "With the DevOps team",
+    schemas.TaskStage.live: "Live in production",
 }
 
 # Stages that only appear once they have actually happened. A task that went
@@ -78,6 +83,10 @@ CONDITIONAL_STAGES = {
     # on every assisted task would imply a step that was skipped, where in fact
     # it was never available -- the same argument as `changes_requested`.
     schemas.TaskStage.authoring,
+    # Only for work that goes somewhere after it is merged or tested.
+    schemas.TaskStage.staging,
+    schemas.TaskStage.deploying,
+    schemas.TaskStage.live,
 }
 
 
@@ -243,6 +252,9 @@ def _build_stages(
     branches: list[schemas.LinkedBranch] | None = None,
     autonomous: bool = False,
     attempts: int = 0,
+    staging: bool = False,
+    deploys: bool = False,
+    release: models.Release | None = None,
 ) -> list[schemas.TaskStageStatus]:
     """
     The stepper: every stage, marked done, current or not yet reached.
@@ -266,7 +278,11 @@ def _build_stages(
         # whose current stage is missing from its own order.
         schemas.TaskStage.authoring: autonomous
         or current is schemas.TaskStage.authoring,
+        schemas.TaskStage.staging: staging
+        or current is schemas.TaskStage.staging,
     }
+    going_live = deploys or (release is not None and release.step == "production")
+    shown[schemas.TaskStage.deploying] = shown[schemas.TaskStage.live] = going_live
     order = [
         stage for stage in schemas.TASK_STAGE_ORDER
         if stage not in CONDITIONAL_STAGES or shown.get(stage, False)
@@ -281,7 +297,7 @@ def _build_stages(
             # The terminal stage is reached, not in flight.
             state = (
                 schemas.StageState.done
-                if stage is schemas.TaskStage.done
+                if stage in (schemas.TaskStage.done, schemas.TaskStage.live)
                 else schemas.StageState.running
             )
         else:
@@ -303,6 +319,14 @@ def _build_stages(
             schemas.TaskStage.analyzed,
         ) and reviews:
             detail = f"{len(reviews)} PR" + ("s" if len(reviews) > 1 else "")
+        elif release is not None and stage is current:
+            if stage in (schemas.TaskStage.staging, schemas.TaskStage.deploying):
+                detail = {
+                    "blocked": "blocked", "failed": "failed",
+                    "rolled_back": "rolled back",
+                }.get(release.state)
+            elif stage is schemas.TaskStage.live and not release.verified:
+                detail = "reported, not seen on GitHub"
 
         stages.append(schemas.TaskStageStatus(
             stage=stage, label=STAGE_LABELS[stage], state=state, detail=detail
@@ -510,6 +534,15 @@ async def build(
     # warning on a board that is showing everything it is being asked for.
     done_keys = {item.key for item in done_items}
 
+    # A release still on its way is not over, whatever GitHub says of the
+    # issue, and GitHub stops listing one a week after it closes.
+    progress = task_progress.Progress.load(db, owner_id)
+    done_items = [
+        *done_items,
+        *_items_on_their_way(db, owner_id, progress, {*done_keys, *(i.key for i in items)}),
+    ]
+    done_keys = {item.key for item in done_items}
+
     # Built through the same path, so a finished card carries the same stages,
     # pull requests and history as a live one. A separate renderer would drift.
     items = [*items, *done_items]
@@ -687,6 +720,8 @@ async def build(
         .filter(
             or_(*comm_clauses),
             models.CommunicationEvent.ticket_key.isnot(None),
+            # 0 is what was gathered before there was a pull request.
+            models.CommunicationEvent.pr_number > 0,
         )
         .distinct()
         .all()
@@ -720,6 +755,8 @@ async def build(
     settings_prefetch = agent_settings.SettingsPrefetch(
         db, owner_id, ticket_keys={item.key for item in items}
     )
+
+    has_driver = authoring.get_driver().name != "none"
 
     cards: list[schemas.TaskCard] = []
     for item in items:
@@ -798,7 +835,28 @@ async def build(
             has_qa_event=has_qa_event,
             item_status=item.status,
         )
-        if item.key in done_keys:
+        # Only once nothing newer is being reviewed or tested. An issue closes
+        # at the merge or when the testers pass it, and neither puts the change
+        # in production.
+        closed = item.key in done_keys
+        release = progress.release(item.key, pr_idents)
+        over = closed or stage in (schemas.TaskStage.merged, schemas.TaskStage.done)
+        if not over or (
+            # Once staging has it, what matters is what the testers say.
+            release is not None
+            and release.step == "staging" and release.state == "live"
+        ):
+            release = None
+        if release is not None:
+            if release.state == "live":
+                stage = schemas.TaskStage.live
+            else:
+                stage = (
+                    schemas.TaskStage.staging if release.step == "staging"
+                    else schemas.TaskStage.deploying
+                )
+                done_keys.discard(item.key)
+        elif closed:
             stage = schemas.TaskStage.done
 
         # A run happening right now outranks the derived stage only while
@@ -858,13 +916,17 @@ async def build(
         card_items = [
             i for i in (task.items if task else [])
             if not (
-                stage in (schemas.TaskStage.testing, schemas.TaskStage.merged, schemas.TaskStage.done)
+                stage in (
+                    schemas.TaskStage.testing, schemas.TaskStage.merged,
+                    schemas.TaskStage.staging, schemas.TaskStage.done,
+                    schemas.TaskStage.deploying, schemas.TaskStage.live,
+                )
                 and i.kind == schemas.WorklistKind.approved_not_merged
             )
         ]
         card_needs_you = any(i.blocked_on_you for i in card_items)
 
-        cards.append(schemas.TaskCard(
+        card = schemas.TaskCard(
             key=item.key,
             source=item.source,
             title=item.title,
@@ -880,6 +942,11 @@ async def build(
                 stage, had_changes, matched, branches,
                 autonomous=item_settings.authoring_mode == "autonomous",
                 attempts=attempts,
+                staging=bool(item_settings.staging_environment),
+                # Signed off before deployments were followed, it waits for none.
+                deploys=bool(agent_settings.deploys_to(item_settings))
+                and stage is not schemas.TaskStage.done,
+                release=release,
             ),
             pull_requests=pull_requests,
             linked_branches=branches,
@@ -899,7 +966,16 @@ async def build(
                 running_by_key[item.key].created_at
                 if item.key in running_by_key else None
             ),
-        ))
+            inquiry=progress.inquiry(item.key),
+            parts=progress.part_lines(item.key),
+            part_of=progress.part_of(item.key),
+            release=task_progress.release_view(release),
+        )
+        card.summary = task_summary.summarize(
+            card, has_driver=has_driver,
+            auto_start=item_settings.auto_start_on_assignment,
+        )
+        cards.append(card)
 
     # Needs-you first, then staleness -- a task that has been round-tripping
     # for a week is the signal worth surfacing, not the one with the worst
@@ -919,6 +995,40 @@ async def build(
         github_available="github" not in unavailable,
         jira_available="jira" not in unavailable,
         unavailable=unavailable,
+    )
+
+
+def _items_on_their_way(
+    db: Session,
+    owner_id: int,
+    progress: task_progress.Progress,
+    listed: set[str],
+) -> list[schemas.AssignedItem]:
+    """Work whose change is not where it has to go yet, and GitHub lists no more."""
+    keys = {
+        r.ticket_key for r in progress.releases
+        if r.ticket_key and r.ticket_key not in listed
+        and not (r.state == "live" and r.step == "production")
+    }
+    if not keys:
+        return []
+    rows = (
+        db.query(models.TrackedTask)
+        .filter(
+            models.TrackedTask.owner_id == owner_id,
+            models.TrackedTask.ticket_key.in_(sorted(keys)),
+        )
+        .all()
+    )
+    return [tracked_item(row) for row in rows]
+
+
+def tracked_item(row: models.TrackedTask) -> schemas.AssignedItem:
+    """A remembered work item in the shape its source would report it."""
+    return schemas.AssignedItem(
+        source=row.source, key=row.ticket_key, title=row.title, url=row.url or "",
+        status=row.status, repo=row.repo, number=row.number, body=row.body,
+        updated_at=row.updated_at,
     )
 
 

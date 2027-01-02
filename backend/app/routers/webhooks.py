@@ -324,6 +324,7 @@ async def register_repo(
         existing.project_board_sync = 1 if request.project_board_sync else 0
         existing.project_column_map = request.project_column_map
         _apply_authoring(existing, request)
+        _apply_delivery(existing, request)
         existing.enabled = 1
         registration = existing
     else:
@@ -348,6 +349,7 @@ async def register_repo(
             owner_id=current_user.id,
         )
         _apply_authoring(registration, request)
+        _apply_delivery(registration, request)
         db.add(registration)
 
     db.commit()
@@ -371,6 +373,7 @@ async def register_repo(
         project_board_sync=bool(registration.project_board_sync),
         project_column_map=registration.project_column_map,
         **_authoring_fields(registration),
+        **_delivery_fields(registration),
         enabled=True,
         webhook_url=f"{PUBLIC_BASE_URL.rstrip('/')}/webhooks/github",
         webhook_secret=secret,
@@ -400,6 +403,28 @@ def _apply_authoring(row, request) -> None:
     row.test_command = _blank_to_none(request.test_command)
 
 
+_DELIVERY_TEXT = (
+    "devops_slack_channel",
+    "staging_environment",
+    "production_environment",
+)
+
+
+def _apply_delivery(row, request) -> None:
+    """Where a tested change goes. Shared by both rows, like the authoring dials."""
+    for name in _DELIVERY_TEXT:
+        setattr(row, name, _blank_to_none(getattr(request, name)))
+    names = [c.strip().lstrip("@") for c in request.devops_contacts if c.strip()]
+    row.devops_contacts = "\n".join(names) or None
+
+
+def _delivery_fields(row) -> dict:
+    return {
+        **{name: getattr(row, name) for name in _DELIVERY_TEXT},
+        "devops_contacts": (row.devops_contacts or "").splitlines(),
+    }
+
+
 # The runtime dials, account-level only.
 #
 # Deliberately a separate pair from `_apply_authoring` / `_authoring_fields`,
@@ -425,6 +450,7 @@ _RUNTIME_NUMBERS = (
     "max_changed_files",
     "max_changed_lines",
     "max_open_autonomous_prs",
+    "authoring_at_once",
     "workspace_ttl_days",
     "calendar_sweep_minutes",
     "calendar_lookahead_days",
@@ -439,6 +465,10 @@ _AUTO_START_FLAGS = (
     "auto_start_on_assignment",
     "auto_start_on_review",
     "auto_start_on_qa",
+    "auto_start_on_checks",
+    "auto_start_on_deploy",
+    "split_without_asking",
+    "answer_questions",
 )
 
 
@@ -707,6 +737,7 @@ async def list_repos(
                 project_board_sync=bool(r.project_board_sync),
                 project_column_map=r.project_column_map,
                 **_authoring_fields(r),
+                **_delivery_fields(r),
                 enabled=bool(r.enabled),
             )
             for r in rows
@@ -780,6 +811,7 @@ async def get_defaults(
         project_column_map=row.project_column_map,
         **_auto_start_fields(row),
         **_authoring_fields(row),
+        **_delivery_fields(row),
         context_docs=[
             d for d in (row.context_doc_ids or "").splitlines() if d.strip()
         ],
@@ -832,6 +864,7 @@ async def save_defaults(
     row.project_column_map = (request.project_column_map or "").strip() or None
     _apply_auto_start(row, request)
     _apply_authoring(row, request)
+    _apply_delivery(row, request)
     _apply_runtime(row, request)
     row.context_doc_ids = "\n".join(doc_ids) if doc_ids else None
 
@@ -853,7 +886,10 @@ async def save_defaults(
         merge_method=row.merge_method or "squash",
         project_board_sync=bool(row.project_board_sync),
         project_column_map=row.project_column_map,
+        # Left out, a saved trigger read back as its default until the next load.
+        **_auto_start_fields(row),
         **_authoring_fields(row),
+        **_delivery_fields(row),
         context_docs=doc_ids,
     )
 

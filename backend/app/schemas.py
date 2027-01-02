@@ -770,6 +770,12 @@ class WorklistKind(str, Enum):
     qa_unanswered = "qa_unanswered"
     approved_not_merged = "approved_not_merged"
     delivery_failed = "delivery_failed"
+    # Tested, and production does not have it.
+    deploy_stopped = "deploy_stopped"
+    # The agent asked something, or proposes to split the work.
+    asked = "asked"
+    # Its pull request cannot be merged, and it did not get that fixed.
+    stuck = "stuck"
     awaiting_review = "awaiting_review"
 
 
@@ -924,8 +930,13 @@ class TaskStage(str, Enum):
     changes_requested = "changes_requested"
     approved = "approved"
     merged = "merged"
+    # On its way to where the testers try it. Shown only with staging set.
+    staging = "staging"
     testing = "testing"
+    # Signed off. The last stage for work that is not deployed.
     done = "done"
+    deploying = "deploying"
+    live = "live"
 
 
 # Display order. The card renders every stage, so one not yet reached reads as
@@ -940,8 +951,11 @@ TASK_STAGE_ORDER: list[TaskStage] = [
     TaskStage.changes_requested,
     TaskStage.approved,
     TaskStage.merged,
+    TaskStage.staging,
     TaskStage.testing,
     TaskStage.done,
+    TaskStage.deploying,
+    TaskStage.live,
 ]
 
 
@@ -963,6 +977,130 @@ class TaskPullRequest(BaseModel):
     review_state: ReviewState | None = None
     round_number: int = 1
     last_reviewer: str | None = None
+
+
+class TaskSummary(BaseModel):
+    """
+    Where a work item stands, in three short sentences.
+
+    Worked out from what is known and never written by a model, so it cannot be
+    wrong in the way a model is.
+    """
+    now: str
+    # "You", "The coding agent", "@lead", "The testers", "The DevOps team"...
+    waiting_for: str
+    needs_you: bool = False
+    next: str
+
+
+class AgentPart(BaseModel):
+    """One piece of a split the agent proposes."""
+    repo: str
+    title: str
+    body: str = ""
+    # Positions of the earlier parts that have to be merged first.
+    after: list[int] = Field(default_factory=list)
+
+
+class AgentInquiry(BaseModel):
+    """What the agent wants to know, or how it wants to split the work."""
+    id: int
+    body: str = ""
+    parts: list[AgentPart] = Field(default_factory=list)
+    at: datetime
+
+
+class TaskPartLine(BaseModel):
+    """One of the work items a larger one was split into."""
+    task_key: str | None = None
+    repo: str
+    title: str
+    finished: bool = False
+
+
+class TaskRelease(BaseModel):
+    """A merged change on its way to staging or production."""
+    step: str  # staging | production
+    environment: str
+    state: str  # waiting | blocked | failed | live | rolled_back
+    verified: bool = False
+    asked: bool = False
+    who: str | None = None
+    detail: str | None = None
+    link: str | None = None
+    changed_at: datetime | None = None
+
+
+class TaskMoment(BaseModel):
+    """One line of a work item's history."""
+    at: datetime
+    title: str
+    query: str | None = None
+    body: str | None = None
+    link: str | None = None
+    failed: bool = False
+    # Set on the person's own notes, which can be removed.
+    note_id: int | None = None
+
+
+class PastTask(BaseModel):
+    """A work item Locus has seen, whether or not it is still on the board."""
+    key: str
+    title: str
+    url: str = ""
+    status: str | None = None
+    finished: bool = False
+    seen_at: datetime
+
+
+class TaskNoteCreate(BaseModel):
+    task_key: str
+    text: str = Field(..., min_length=1, max_length=4000)
+
+
+class TaskKeyRequest(BaseModel):
+    task_key: str
+
+
+class TaskChatResponse(BaseModel):
+    conversation_id: int
+
+
+class AgentAnswer(BaseModel):
+    task_key: str
+    answer: str = Field(..., min_length=1, max_length=4000)
+
+
+class SplitDecision(BaseModel):
+    task_key: str
+    # False has the work written as one.
+    agree: bool
+
+
+class InboxEntry(BaseModel):
+    """A Slack message to the person, and what became of it."""
+    id: int
+    who: str
+    place: str | None = None
+    private: bool = False
+    text: str
+    link: str | None = None
+    state: str  # waiting | answered | done
+    task_keys: list[str] = Field(default_factory=list)
+    told: str | None = None
+    at: datetime
+
+
+class Inbox(BaseModel):
+    entries: list[InboxEntry] = Field(default_factory=list)
+    # False without the person's own Slack token. Not read is not the same as
+    # nothing there, and the page has to say which.
+    readable: bool = False
+    slack_connected: bool = False
+
+
+class InboxUpdate(BaseModel):
+    done: bool
 
 
 class TaskCard(BaseModel):
@@ -1038,6 +1176,12 @@ class TaskCard(BaseModel):
     # When that run started, so the UI can show how long it has been going.
     authoring_started_at: datetime | None = None
 
+    summary: TaskSummary | None = None
+    inquiry: AgentInquiry | None = None
+    parts: list[TaskPartLine] = Field(default_factory=list)
+    part_of: str | None = None
+    release: TaskRelease | None = None
+
 
 class TaskBoard(BaseModel):
     """Every assigned task, ordered by whether it is waiting on you."""
@@ -1087,6 +1231,13 @@ class TaskDetail(BaseModel):
     # every pull request that touched it.
     events: list[CommunicationEvent] = []
 
+    # Everything that happened, oldest first: what `events` holds and the rest.
+    history: list[TaskMoment] = []
+    # What could not be read about it, the last time.
+    problem: str | None = None
+    # The whole record, ready to be copied.
+    markdown: str = ""
+
     # The task's report document. Null when Docs is not connected -- the task
     # renders without a link rather than the view failing.
     doc_url: str | None = None
@@ -1134,6 +1285,26 @@ class RepoRegister(BaseModel):
     )
     close_issues_on_merge: bool = Field(
         True, description="Close linked GitHub issues when the PR merges"
+    )
+    devops_slack_channel: str | None = Field(
+        None,
+        description=(
+            "Where the DevOps team is asked to deploy what the testers passed. "
+            "Blank means the work is done once it is tested."
+        ),
+    )
+    devops_contacts: list[str] = Field(
+        default_factory=list, description="Names of the DevOps team, as Slack shows them"
+    )
+    staging_environment: str | None = Field(
+        None,
+        description=(
+            "What GitHub calls staging under Deployments. With it set, the "
+            "testers are asked once staging has the change."
+        ),
+    )
+    production_environment: str | None = Field(
+        None, description='What GitHub calls production. Blank is "production"'
     )
     close_on_qa_signoff: bool = Field(
         False,
@@ -1270,6 +1441,26 @@ class PRAgentDefaultsUpdate(BaseModel):
     )
     close_issues_on_merge: bool = Field(
         True, description="Close linked GitHub issues when a PR merges"
+    )
+    devops_slack_channel: str | None = Field(
+        None,
+        description=(
+            "Where the DevOps team is asked to deploy what the testers passed. "
+            "Blank means the work is done once it is tested."
+        ),
+    )
+    devops_contacts: list[str] = Field(
+        default_factory=list, description="Names of the DevOps team, as Slack shows them"
+    )
+    staging_environment: str | None = Field(
+        None,
+        description=(
+            "What GitHub calls staging under Deployments. With it set, the "
+            "testers are asked once staging has the change."
+        ),
+    )
+    production_environment: str | None = Field(
+        None, description='What GitHub calls production. Blank is "production"'
     )
     close_on_qa_signoff: bool = Field(
         False,
@@ -1454,6 +1645,30 @@ class PRAgentDefaultsUpdate(BaseModel):
         ),
     )
 
+    auto_start_on_checks: bool = Field(
+        True,
+        description=(
+            "Repair the agent's own pull requests when their checks fail or "
+            "they conflict, up to three times each"
+        ),
+    )
+    auto_start_on_deploy: bool = Field(
+        True, description="Look for the cause when a deployment of its work fails"
+    )
+    split_without_asking: bool = Field(
+        False, description="Split a large work item into issues without asking first"
+    )
+    authoring_at_once: int | None = Field(
+        None, ge=1, le=8, description="How many work items the agent writes at a time"
+    )
+    answer_questions: bool = Field(
+        False,
+        description=(
+            "Answer colleagues who ask in Slack about a work item. Off by "
+            "default, because it speaks in your name."
+        ),
+    )
+
     authoring_driver_options: dict[str, DriverOptions] = Field(
         default_factory=dict,
         description=(
@@ -1530,6 +1745,10 @@ class RepoRegistration(BaseModel):
     jira_done_status: str = "Done"
     close_issues_on_merge: bool = True
     close_on_qa_signoff: bool = False
+    devops_slack_channel: str | None = None
+    devops_contacts: list[str] = []
+    staging_environment: str | None = None
+    production_environment: str | None = None
     reviewers: list[str] = []
     reviewer_contacts: str | None = None
     review_slack_channel: str | None = None
@@ -1567,6 +1786,8 @@ class AuthoringAttemptEntry(BaseModel):
     model: str | None = None
     context_mode: str | None = None
     opened: bool = False
+    # It asked or proposed something instead of writing.
+    noted: bool = False
     error: str | None = None
     files_changed: int = 0
     lines_changed: int = 0

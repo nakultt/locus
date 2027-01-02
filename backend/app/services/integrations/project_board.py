@@ -85,8 +85,11 @@ DEFAULT_STAGE_COLUMNS: dict[str, str] = {
     "changes_requested": "In progress",
     "approved": "In progress",
     "merged": "In progress",
+    "staging": "In progress",
     "testing": "In progress",
     "done": "Done",
+    "deploying": "In progress",
+    "live": "Done",
 }
 
 

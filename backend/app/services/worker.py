@@ -437,3 +437,64 @@ async def assignment_loop() -> None:
             raise
         except Exception:
             logger.exception("Assignment sweep failed")
+
+
+async def _sweep_forever(name: str, seconds: int, lock: int, sweep) -> None:
+    """One pass of `sweep` every `seconds`, by one instance, surviving its errors."""
+    from app.core.locks import advisory_lock
+
+    logger.info("%s started", name)
+
+    while True:
+        try:
+            await asyncio.sleep(seconds)
+            with advisory_lock(lock) as held:
+                if not held:
+                    continue
+                count = await sweep()
+            if count:
+                logger.info("%s handled %s item(s)", name, count)
+        except asyncio.CancelledError:
+            logger.info("%s stopping", name)
+            raise
+        except Exception:
+            logger.exception("%s failed", name)
+
+
+async def gather_loop() -> None:
+    """Keep the record of every assigned work item, and read what is new about it."""
+    from app.core.locks import GATHER_LOCK
+    from app.services.pipeline.task_record import sweep_once
+
+    await _sweep_forever("Task gathering", 300, GATHER_LOCK, sweep_once)
+
+
+async def release_loop() -> None:
+    """Follow merged changes to staging and production."""
+    from app.core.locks import RELEASE_LOCK
+    from app.services.pipeline.releases import sweep_once
+
+    await _sweep_forever("Release follower", 60, RELEASE_LOCK, sweep_once)
+
+
+async def upkeep_loop() -> None:
+    """Look for answers to the agent's questions, and repair its pull requests."""
+    from app.core.locks import UPKEEP_LOCK
+    from app.services.authoring.upkeep import sweep_once
+
+    await _sweep_forever("Agent upkeep", 90, UPKEEP_LOCK, sweep_once)
+
+
+async def errand_loop() -> None:
+    """Run what is waiting for the coding agent. Claimed per row, so no lock."""
+    from app.services.authoring.errands import run_forever
+
+    await run_forever()
+
+
+async def inbox_loop() -> None:
+    """Take in Slack messages to each person, also from while nothing listened."""
+    from app.core.locks import INBOX_LOCK
+    from app.services.pipeline.inbox import sweep_once
+
+    await _sweep_forever("Inbox", 300, INBOX_LOCK, sweep_once)

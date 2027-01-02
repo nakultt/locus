@@ -73,6 +73,9 @@ class Conversation(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     title = Column(String(255), nullable=False, default="New Chat")
+    # The work item this conversation is about, when it is about one. Questions
+    # in it are answered from that item's record by a model with no tools.
+    task_key = Column(String(128), nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
 
@@ -613,6 +616,16 @@ class RepoWebhook(Base):
     prepare_command = Column(Text, nullable=True)
     # The authoring test gate. NULL means no gate.
     test_command = Column(Text, nullable=True)
+
+    # ---- staging and production ---------------------------------------------
+    # Where the DevOps team is asked to deploy what the testers passed. Blank
+    # means this work is done once it is tested.
+    devops_slack_channel = Column(String(255), nullable=True)
+    devops_contacts = Column(Text, nullable=True)  # newline-separated names
+    # What GitHub calls these under Deployments. With staging set the testers
+    # are asked once staging has the change, not at the merge.
+    staging_environment = Column(String(255), nullable=True)
+    production_environment = Column(String(255), nullable=True)
     enabled = Column(Integer, nullable=False, default=1)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
@@ -663,6 +676,16 @@ class PRAgentDefaults(Base):
     source_path = Column(Text, nullable=True)
     prepare_command = Column(Text, nullable=True)
     test_command = Column(Text, nullable=True)
+
+    # ---- staging and production ---------------------------------------------
+    # Where the DevOps team is asked to deploy what the testers passed. Blank
+    # means this work is done once it is tested.
+    devops_slack_channel = Column(String(255), nullable=True)
+    devops_contacts = Column(Text, nullable=True)  # newline-separated names
+    # What GitHub calls these under Deployments. With staging set the testers
+    # are asked once staging has the change, not at the merge.
+    staging_environment = Column(String(255), nullable=True)
+    production_environment = Column(String(255), nullable=True)
     # Newline-separated Google Doc ids read as context on every run. Per-repo
     # docs describe one codebase; these are the standards that apply to all of
     # them, and without them an unregistered repo reviews against nothing.
@@ -767,6 +790,18 @@ class PRAgentDefaults(Base):
     auto_start_on_assignment = Column(Integer, nullable=False, default=0)
     auto_start_on_review = Column(Integer, nullable=False, default=1)
     auto_start_on_qa = Column(Integer, nullable=False, default=1)
+    # Repairing the agent's own pull requests, and finding out why a change of
+    # its own could not be deployed. Both only ever act on autonomous work.
+    auto_start_on_checks = Column(Integer, nullable=False, default=1)
+    auto_start_on_deploy = Column(Integer, nullable=False, default=1)
+    # Off, the agent proposes a split and somebody agrees to it first.
+    split_without_asking = Column(Integer, nullable=False, default=0)
+    # How many work items it writes at the same time.
+    authoring_at_once = Column(Integer, nullable=True)
+
+    # Answering colleagues who ask in Slack. Off by default: it speaks in the
+    # person's name, and an upgrade must not start doing that by itself.
+    answer_questions = Column(Integer, nullable=False, default=0)
 
     # ---- the calendar agent ------------------------------------------------
     # Per-user dials on a per-user agent. The sweep interval is how often this
@@ -882,6 +917,8 @@ class AuthoringAttempt(Base):
     state = Column(String(16), nullable=False, default="finished", index=True)
 
     opened = Column(Integer, nullable=False, default=0)
+    # It asked or proposed something instead of writing. Not counted as a try.
+    noted = Column(Integer, nullable=False, default=0)
     error = Column(Text, nullable=True)
     files_changed = Column(Integer, nullable=False, default=0)
     lines_changed = Column(Integer, nullable=False, default=0)
@@ -1078,3 +1115,227 @@ class LLMSetting(Base):
 
     def __repr__(self) -> str:
         return f"<LLMSetting(owner_id={self.owner_id}, provider={self.provider})>"
+
+
+class TrackedTask(Base):
+    """
+    Every work item from the moment it is first seen assigned.
+
+    Kept for good: an issue leaves the board a week after it closes, and what
+    was decided about it is still worth finding. `gathered_for` is the
+    `updated_at` whose comments and discussion were read, which is how a change
+    is told from a second look.
+    """
+    __tablename__ = "tracked_tasks"
+    __table_args__ = (UniqueConstraint("owner_id", "ticket_key", name="uq_tracked_task"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    ticket_key = Column(String(128), nullable=False, index=True)
+    source = Column(String(16), nullable=False)
+    repo = Column(String(255), nullable=True)
+    number = Column(Integer, nullable=True)
+    title = Column(Text, nullable=False)
+    url = Column(Text, nullable=False, default="")
+    status = Column(String(128), nullable=True)
+    body = Column(Text, nullable=True)
+    updated_at = Column(DateTime(timezone=True), nullable=True)
+    seen_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    # When it left the board: finished long ago, or given to someone else.
+    gone_at = Column(DateTime(timezone=True), nullable=True)
+    tried_at = Column(DateTime(timezone=True), nullable=True)
+    gathered_at = Column(DateTime(timezone=True), nullable=True)
+    gathered_for = Column(DateTime(timezone=True), nullable=True)
+    # Why the last gathering was incomplete.
+    problem = Column(Text, nullable=True)
+
+
+class TaskEvent(Base):
+    """
+    What happened to a work item that no other table holds.
+
+    kind: assigned | unassigned | status | edited | comment | note. `trusted`
+    says whether a model may be told: anyone can comment on a public issue, and
+    the brief goes to a program with a shell.
+    """
+    __tablename__ = "task_events"
+
+    id = Column(Integer, primary_key=True, index=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    ticket_key = Column(String(128), nullable=False, index=True)
+    kind = Column(String(16), nullable=False)
+    who = Column(String(255), nullable=True)
+    body = Column(Text, nullable=True)
+    link = Column(Text, nullable=True)
+    trusted = Column(Integer, nullable=False, default=1)
+    at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class Release(Base):
+    """
+    One merged change on its way to staging or production.
+
+    step: staging | production. state: waiting | blocked | failed | live |
+    rolled_back. `verified` is GitHub showing the change there; without it,
+    `live` is only what somebody said.
+    """
+    __tablename__ = "releases"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "repo", "pr_number", "step", name="uq_release"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    ticket_key = Column(String(128), nullable=True, index=True)
+    repo = Column(String(255), nullable=False, index=True)
+    pr_number = Column(Integer, nullable=False)
+    title = Column(Text, nullable=False, default="")
+    url = Column(Text, nullable=False, default="")
+    sha = Column(String(64), nullable=False, default="")  # the commit the merge made
+    environment = Column(String(255), nullable=False)
+    step = Column(String(16), nullable=False, default="production")
+    state = Column(String(16), nullable=False, default="waiting")
+    tested = Column(Integer, nullable=False, default=0)
+    verified = Column(Integer, nullable=False, default=0)
+    who = Column(String(255), nullable=True)
+    detail = Column(Text, nullable=True)
+    link = Column(Text, nullable=True)
+    slack_channel = Column(String(64), nullable=True)
+    slack_ts = Column(String(32), nullable=True)
+    slack_last_ts = Column(String(32), nullable=True)
+    asked_at = Column(DateTime(timezone=True), nullable=True)
+    # What follows a change being there was done.
+    told = Column(Integer, nullable=False, default=0)
+    at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    changed_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class AgentInquiry(Base):
+    """A question the agent asked before writing, or a split when it has parts."""
+    __tablename__ = "agent_inquiries"
+
+    id = Column(Integer, primary_key=True, index=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    ticket_key = Column(String(128), nullable=False, index=True)
+    body = Column(Text, nullable=False, default="")
+    parts_json = Column(Text, nullable=False, default="[]")
+    at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    slack_channel = Column(String(64), nullable=True)
+    slack_ts = Column(String(32), nullable=True)
+    # What was already judged not to be an answer.
+    heard = Column(String(64), nullable=True)
+    answer = Column(Text, nullable=True)  # empty when set aside without one
+    answered_by = Column(String(255), nullable=True)
+    answered_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class TaskPart(Base):
+    """One of the issues a larger work item was split into."""
+    __tablename__ = "task_parts"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "parent_key", "position", name="uq_task_part"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    parent_key = Column(String(128), nullable=False, index=True)
+    position = Column(Integer, nullable=False)
+    repo = Column(String(255), nullable=False)
+    title = Column(Text, nullable=False)
+    body = Column(Text, nullable=False, default="")
+    after_json = Column(Text, nullable=False, default="[]")
+    # The issue opened for it. Null until there is one.
+    ticket_key = Column(String(128), nullable=True, index=True)
+
+
+class PullTrouble(Base):
+    """An open pull request of the agent's that cannot be merged as it is."""
+    __tablename__ = "pull_troubles"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "repo", "pr_number", name="uq_pull_trouble"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    repo = Column(String(255), nullable=False)
+    pr_number = Column(Integer, nullable=False)
+    kind = Column(String(16), nullable=False)  # checks | conflict
+    sha = Column(String(64), nullable=False)
+    tries = Column(Integer, nullable=False, default=1)
+    yours = Column(Integer, nullable=False, default=0)
+    detail = Column(Text, nullable=True)
+    at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class AgentErrand(Base):
+    """
+    One request waiting for the coding agent.
+
+    kind: checks | conflict | deploy | start. Claimed with a conditional
+    UPDATE, like `PRJob`. One that was running when a process died is dropped
+    and not run again: nobody watched it, and it could open a pull request from
+    half a piece of work.
+    """
+    __tablename__ = "agent_errands"
+
+    id = Column(Integer, primary_key=True, index=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    ticket_key = Column(String(128), nullable=False)
+    repo = Column(String(255), nullable=False, default="")
+    pr_number = Column(Integer, nullable=False, default=0)
+    kind = Column(String(16), nullable=False)
+    said = Column(Text, nullable=True)
+    state = Column(String(16), nullable=False, default="queued", index=True)
+    at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class InboxNote(Base):
+    """
+    A Slack message written to the person, or tagging them.
+
+    Shown to that person only. None of it goes into a work item's record, a
+    brief or a report. state: waiting | answered | done.
+    """
+    __tablename__ = "inbox_notes"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "channel", "ts", name="uq_inbox_note"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    channel = Column(String(64), nullable=False)
+    place = Column(String(255), nullable=True)
+    ts = Column(String(32), nullable=False)
+    thread_ts = Column(String(32), nullable=True)
+    who = Column(String(64), nullable=False)
+    name = Column(String(255), nullable=True)
+    text = Column(Text, nullable=False, default="")
+    link = Column(Text, nullable=True)
+    private = Column(Integer, nullable=False, default=0)
+    state = Column(String(16), nullable=False, default="waiting")
+    task_keys = Column(Text, nullable=True)  # newline-separated
+    told = Column(Text, nullable=True)
+    at = Column(DateTime(timezone=True), nullable=False)
+
+
+class InboxMark(Base):
+    """Where the last complete look at one account's Slack ended."""
+    __tablename__ = "inbox_marks"
+
+    owner_id = Column(Integer, ForeignKey("users.id"), primary_key=True)
+    heard_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class AnsweredQuestion(Base):
+    """Slack messages taken to be answered, so that none is answered twice."""
+    __tablename__ = "answered_questions"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "channel", "ts", name="uq_answered_question"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    channel = Column(String(64), nullable=False)
+    ts = Column(String(32), nullable=False)
+    who = Column(String(64), nullable=False)
+    at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())

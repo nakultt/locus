@@ -82,10 +82,30 @@ class EffectiveSettings:
     auto_start_on_assignment: bool = False
     auto_start_on_review: bool = True
     auto_start_on_qa: bool = True
+    # Repairing its own pull requests, and a deployment of its own that failed.
+    auto_start_on_checks: bool = True
+    auto_start_on_deploy: bool = True
+    split_without_asking: bool = False
+    # Answering colleagues who ask in Slack.
+    answer_questions: bool = False
+
+    # Where a tested change goes. All four blank means it goes nowhere, and the
+    # work is done once the testers pass it.
+    devops_slack_channel: str | None = None
+    devops_contacts: list[str] = field(default_factory=list)
+    staging_environment: str | None = None
+    production_environment: str | None = None
 
     # Per key: "repo", "defaults", or "unset". The dashboard shows this so a
     # skipped stage can be traced to the setting responsible.
     sources: dict[str, str] = field(default_factory=dict)
+
+
+def deploys_to(settings: EffectiveSettings) -> str | None:
+    """The environment a tested change goes to, or None when it goes nowhere."""
+    if settings.production_environment:
+        return settings.production_environment
+    return "production" if settings.devops_slack_channel else None
 
 
 def _lines(value: str | None) -> list[str]:
@@ -516,7 +536,11 @@ def _resolve_authoring(
     # settings, which is not the same as choosing the dataclass defaults -- but
     # it resolves to them, because that is the behaviour the install already
     # had before these were settings.
-    for _flag in ("auto_start_on_assignment", "auto_start_on_review", "auto_start_on_qa"):
+    for _flag in (
+        "auto_start_on_assignment", "auto_start_on_review", "auto_start_on_qa",
+        "auto_start_on_checks", "auto_start_on_deploy", "split_without_asking",
+        "answer_questions",
+    ):
         stored = getattr(defaults, _flag, None) if defaults else None
         if stored is None:
             resolved.sources[_flag] = "unset"
@@ -528,6 +552,18 @@ def _resolve_authoring(
         resolved, "preset_label",
         (registration.preset_label or "").strip() if registration else "",
         (defaults.preset_label or "").strip() if defaults else "",
+    )
+    for _name in (
+        "devops_slack_channel", "staging_environment", "production_environment",
+    ):
+        setattr(resolved, _name, pick_text(
+            resolved, _name,
+            (getattr(registration, _name) or "").strip() if registration else "",
+            (getattr(defaults, _name) or "").strip() if defaults else "",
+        ))
+    contacts = _lines(registration.devops_contacts) if registration else []
+    resolved.devops_contacts = contacts or (
+        _lines(defaults.devops_contacts) if defaults else []
     )
     resolved.source_path = pick_text(
         resolved, "source_path",

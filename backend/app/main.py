@@ -13,22 +13,30 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.core.database import Base, engine
 from app.core.platform import ensure_platform_paths
 from app.routers import (
+    agent_requests,
     auth,
     chat,
     conversations,
     google_oauth,
+    inbox,
     linear_oauth,
     schedule,
     settings,
     slack_events,
+    task_record,
     tasks,
     webhooks,
 )
 from app.services.worker import (
     assignment_loop,
     calendar_agent_loop,
+    errand_loop,
+    gather_loop,
+    inbox_loop,
     merge_gate_loop,
     qa_email_loop,
+    release_loop,
+    upkeep_loop,
     worker_loop,
 )
 
@@ -47,6 +55,11 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(merge_gate_loop()),
         asyncio.create_task(calendar_agent_loop()),
         asyncio.create_task(assignment_loop()),
+        asyncio.create_task(gather_loop()),
+        asyncio.create_task(release_loop()),
+        asyncio.create_task(upkeep_loop()),
+        asyncio.create_task(errand_loop()),
+        asyncio.create_task(inbox_loop()),
     ]
     try:
         yield
@@ -126,6 +139,9 @@ app.include_router(conversations.router, prefix="/api", tags=["Conversations"])
 app.include_router(settings.router, prefix="/api/settings", tags=["Settings"])
 app.include_router(schedule.router, prefix="/api/schedule", tags=["Scheduler"])
 app.include_router(tasks.router, prefix="/tasks", tags=["Tasks"])
+app.include_router(inbox.router, prefix="/inbox", tags=["Inbox"])
+app.include_router(task_record.router, prefix="/tasks", tags=["Tasks"])
+app.include_router(agent_requests.router, prefix="/tasks", tags=["Tasks"])
 app.include_router(webhooks.router, prefix="/webhooks", tags=["Webhooks"])
 app.include_router(slack_events.router, prefix="/webhooks", tags=["Webhooks"])
 
