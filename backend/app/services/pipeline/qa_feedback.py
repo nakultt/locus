@@ -44,6 +44,7 @@ import httpx
 
 from app.services.chat.llm import get_llm, message_text
 from app.services.integrations import project_board
+from app.services.pipeline import releases
 from app.services.pipeline.merge_actions import close_github_issue, transition_jira_ticket
 from app.services.pipeline.pr_agent import work_item_keys_for
 
@@ -352,6 +353,20 @@ async def handle_qa_reply(
                 github_token, repo, issue_numbers, "done",
                 column_map=project_column_map,
             )
+
+        # A passed change goes on to production. Here rather than in either
+        # caller, so that a Slack reply and an email one do the same.
+        if db is not None and owner_id is not None and pr_number:
+            keys = work_item_keys_for(repo, ticket_keys, issue_numbers)
+            try:
+                await releases.signed_off(
+                    db, owner_id=owner_id, repo=repo, pr_number=pr_number,
+                    ticket_key=keys[0] if keys else None,
+                    configs=integration_configs,
+                )
+            except Exception as e:
+                db.rollback()
+                outcome["errors"].append(f"DevOps was not asked: {e}")
 
         # Only when the merge deferred closing to here. Otherwise the work item
         # was already closed at merge and re-closing it would either no-op or,

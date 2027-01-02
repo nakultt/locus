@@ -10,14 +10,17 @@ earlier workflow stage -- or reopen a closed one -- is refused rather than
 applied.
 """
 
+import json
 import logging
 from uuid import uuid4
 
 import httpx
 
+from app import models
 from app.schemas import MergeActionResult, PRAnalysisResult
 from app.services.chat.llm import get_llm, message_text
 from app.services.integrations import google_auth, project_board
+from app.services.pipeline import comms_log
 
 logger = logging.getLogger(__name__)
 
@@ -478,6 +481,151 @@ async def post_qa_thread(
     return payload.get("ts"), payload.get("channel"), text
 
 
+async def ask_testers(
+    result: PRAnalysisResult,
+    integration_configs: dict[str, dict],
+    outcome: MergeActionResult,
+    *,
+    qa_recipients: list[str] | None,
+    qa_slack_channel: str | None,
+    review_asks: list[str] | None = None,
+    db=None,
+    user_id: int | None = None,
+) -> None:
+    """
+    Send the testing team its brief, filling in `outcome`.
+
+    At merge, or once staging has the change when there is a staging.
+    """
+    # QA notification in Slack, as a thread so replies are attributable.
+    if qa_slack_channel and "slack" in integration_configs:
+        try:
+            brief = outcome.qa_brief or await draft_qa_brief(result, review_asks)
+            outcome.qa_brief = brief
+            (
+                outcome.qa_thread_ts,
+                outcome.qa_channel_id,
+                outcome.qa_slack_text,
+            ) = await post_qa_thread(
+                integration_configs["slack"], qa_slack_channel, result, brief
+            )
+            if outcome.qa_thread_ts:
+                outcome.qa_notified = True
+            else:
+                outcome.errors.append("Could not post the QA thread to Slack")
+        except Exception as e:
+            outcome.errors.append(f"Slack QA notification failed: {e}")
+
+    # QA notification by email
+    if qa_recipients:
+        gmail_config = integration_configs.get("gmail")
+        if gmail_config:
+            try:
+                brief = outcome.qa_brief or await draft_qa_brief(result, review_asks)
+                ok, detail, message_id, body = await email_test_team(
+                    gmail_config, qa_recipients, result, brief,
+                    db=db, user_id=user_id,
+                )
+                # Recorded whether or not the send succeeded: a QA email that
+                # failed to go out is more important to surface than one that
+                # went out fine.
+                outcome.qa_email_to = list(qa_recipients)
+                outcome.qa_email_subject = (
+                    f"[Ready to test] {result.context.repo}"
+                    f"#{result.context.pr_number} — {result.context.title}"
+                )
+                # The body the send actually used, not a second render of it.
+                # A reconstruction drifts from what the recipient saw, which
+                # makes the record worse than useless.
+                outcome.qa_email_body = body
+                if ok:
+                    outcome.qa_notified = True
+                    outcome.qa_brief = brief
+                    outcome.qa_email_message_id = message_id
+                else:
+                    outcome.errors.append(detail)
+            except Exception as e:
+                outcome.errors.append(f"QA notification failed: {e}")
+        else:
+            outcome.errors.append(
+                "QA recipients configured but Gmail is not connected"
+            )
+
+
+def record_testers(
+    db,
+    owner_id: int,
+    result: PRAnalysisResult,
+    settings,
+    outcome: MergeActionResult,
+    ticket_key: str | None = None,
+) -> None:
+    """
+    Keep what the testing team was told, and the thread their reply arrives on.
+
+    One writer for both moments the brief is sent, so a reply is traced the
+    same way whether it was sent at merge or from staging.
+    """
+    repo, pr_number = result.context.repo, result.context.pr_number
+
+    # What the test team was actually told, in both channels.
+    if outcome.qa_slack_text:
+        comms_log.record(
+            db, owner_id=owner_id, repo=repo, pr_number=pr_number,
+            loop="qa", direction="sent", channel="slack",
+            target=settings.slack_channel,
+            body=outcome.qa_slack_text,
+            outcome="ready_to_test",
+            ticket_key=ticket_key,
+            succeeded=bool(outcome.qa_thread_ts),
+        )
+    if outcome.qa_email_body:
+        comms_log.record(
+            db, owner_id=owner_id, repo=repo, pr_number=pr_number,
+            loop="qa", direction="sent", channel="email",
+            target=", ".join(outcome.qa_email_to),
+            participant=", ".join(outcome.qa_email_to),
+            subject=outcome.qa_email_subject,
+            body=outcome.qa_email_body,
+            outcome="ready_to_test",
+            ticket_key=ticket_key,
+            # This row's own evidence, not `qa_notified` -- that flag
+            # is shared with the Slack post, so a successful thread
+            # made a rejected email read as delivered. The message id
+            # exists only when Gmail accepted the send, exactly as
+            # `qa_thread_ts` is the Slack post's own proof.
+            succeeded=bool(outcome.qa_email_message_id),
+        )
+
+    # Record the thread so a tester's reply can be traced back to the
+    # work items it should reopen -- a Slack reply carries none of that.
+    if (
+        outcome.qa_thread_ts
+        or outcome.qa_email_message_id
+        or outcome.qa_slack_text
+        or outcome.qa_email_body
+        or settings.close_on_qa_signoff
+    ):
+        db.add(models.QAThread(
+            repo=repo,
+            pr_number=pr_number,
+            pr_url=result.context.url,
+            # Prefer the id Slack resolved the post to; an inbound
+            # event never carries the "#web" name typed at
+            # registration, so storing that name matches nothing.
+            slack_channel=outcome.qa_channel_id or settings.slack_channel,
+            slack_thread_ts=outcome.qa_thread_ts,
+            email_message_id=outcome.qa_email_message_id,
+            ticket_keys_json=json.dumps([t.key for t in result.context.tickets]),
+            issue_numbers_json=json.dumps([
+                i.number for i in result.context.linked_issues
+                if i.relation == "closes"
+            ]),
+            owner_id=owner_id,
+        ))
+        db.commit()
+
+
 async def run_merge_actions(
     result: PRAnalysisResult,
     integration_configs: dict[str, dict],
@@ -597,58 +745,10 @@ async def run_merge_actions(
             # reported as failed because a board could not be updated.
             outcome.errors.append(f"Project board sync failed: {e}")
 
-    # QA notification in Slack, as a thread so replies are attributable.
-    if qa_slack_channel and "slack" in integration_configs:
-        try:
-            brief = outcome.qa_brief or await draft_qa_brief(result, review_asks)
-            outcome.qa_brief = brief
-            (
-                outcome.qa_thread_ts,
-                outcome.qa_channel_id,
-                outcome.qa_slack_text,
-            ) = await post_qa_thread(
-                integration_configs["slack"], qa_slack_channel, result, brief
-            )
-            if outcome.qa_thread_ts:
-                outcome.qa_notified = True
-            else:
-                outcome.errors.append("Could not post the QA thread to Slack")
-        except Exception as e:
-            outcome.errors.append(f"Slack QA notification failed: {e}")
-
-    # QA notification by email
-    if qa_recipients:
-        gmail_config = integration_configs.get("gmail")
-        if gmail_config:
-            try:
-                brief = outcome.qa_brief or await draft_qa_brief(result, review_asks)
-                ok, detail, message_id, body = await email_test_team(
-                    gmail_config, qa_recipients, result, brief,
-                    db=db, user_id=user_id,
-                )
-                # Recorded whether or not the send succeeded: a QA email that
-                # failed to go out is more important to surface than one that
-                # went out fine.
-                outcome.qa_email_to = list(qa_recipients)
-                outcome.qa_email_subject = (
-                    f"[Ready to test] {result.context.repo}"
-                    f"#{result.context.pr_number} — {result.context.title}"
-                )
-                # The body the send actually used, not a second render of it.
-                # A reconstruction drifts from what the recipient saw, which
-                # makes the record worse than useless.
-                outcome.qa_email_body = body
-                if ok:
-                    outcome.qa_notified = True
-                    outcome.qa_brief = brief
-                    outcome.qa_email_message_id = message_id
-                else:
-                    outcome.errors.append(detail)
-            except Exception as e:
-                outcome.errors.append(f"QA notification failed: {e}")
-        else:
-            outcome.errors.append(
-                "QA recipients configured but Gmail is not connected"
-            )
+    await ask_testers(
+        result, integration_configs, outcome,
+        qa_recipients=qa_recipients, qa_slack_channel=qa_slack_channel,
+        review_asks=review_asks, db=db, user_id=user_id,
+    )
 
     return outcome
