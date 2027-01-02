@@ -15,6 +15,7 @@ import { createViewCache } from "@/lib/view-cache";
 import {
   connectIntegration,
   disconnectIntegration,
+  getPRAgentSummary,
   listIntegrations,
   type Integration,
 } from "@/lib/api";
@@ -371,6 +372,22 @@ export default function IntegrationsView() {
   const userId = user?.id;
   const apiBaseUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
+  // Slack with a bot token and no user token looks connected and is half blind.
+  const [slackHalf, setSlackHalf] = useState(false);
+  useEffect(() => {
+    if (!userId) return;
+    getPRAgentSummary()
+      .then((summary) => {
+        const slack = summary.services?.find((s) => s.key === "slack");
+        setSlackHalf(
+          !!slack?.connected &&
+            slack.capabilities.some((c) => c.key === "search" && !c.available)
+        );
+      })
+      // Only a hint: without it the page is as it was.
+      .catch(() => setSlackHalf(false));
+  }, [userId, connected]);
+
   const refresh = useCallback(async () => {
     if (!userId) {
       setLoading(false);
@@ -554,6 +571,19 @@ export default function IntegrationsView() {
           The pipeline reads pull requests and posts its analysis through
           GitHub. Until it is connected, nothing else on this page has anything
           to act on.
+        </Notice>
+      )}
+
+      {!loading && connected.has("slack") && slackHalf && (
+        <Notice
+          tone="warning"
+          className="mt-5"
+          title="One more Slack token is needed"
+          icon={<Plug aria-hidden />}
+        >
+          Locus can post, but it cannot read messages to you or past discussion.
+          Disconnect Slack, then connect it again with your user token (xoxp-)
+          too.
         </Notice>
       )}
 

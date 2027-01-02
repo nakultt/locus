@@ -64,6 +64,8 @@ export const LOOP: Record<CommLoop, { label: string; tone: Tone }> = {
   context: { label: "Context", tone: "neutral" },
   review: { label: "Review", tone: "info" },
   qa: { label: "Testing", tone: "success" },
+  deploy: { label: "Deployment", tone: "info" },
+  asked: { label: "Questions", tone: "neutral" },
 };
 
 export const KIND: Record<WorklistKind, { label: string; tone: Tone }> = {
@@ -72,6 +74,9 @@ export const KIND: Record<WorklistKind, { label: string; tone: Tone }> = {
   qa_unanswered: { label: "No word from testing", tone: "warning" },
   approved_not_merged: { label: "Approved, not merged", tone: "success" },
   delivery_failed: { label: "Message not delivered", tone: "warning" },
+  deploy_stopped: { label: "Not deployed", tone: "danger" },
+  asked: { label: "Question", tone: "warning" },
+  stuck: { label: "Cannot be merged", tone: "danger" },
   awaiting_review: { label: "Waiting on review", tone: "neutral" },
 };
 
@@ -92,8 +97,11 @@ export const TASK_STAGE: Record<TaskStage, { label: string; tone: Tone }> = {
   changes_requested: { label: "Changes requested", tone: "danger" },
   approved: { label: "Approved", tone: "success" },
   merged: { label: "Merged", tone: "accent" },
+  staging: { label: "Going to staging", tone: "accent" },
   testing: { label: "Testing", tone: "accent" },
   done: { label: "Done", tone: "success" },
+  deploying: { label: "With the DevOps team", tone: "accent" },
+  live: { label: "Live in production", tone: "success" },
 };
 
 export const OUTCOME_LABEL: Record<string, string> = {

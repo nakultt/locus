@@ -19,7 +19,11 @@ os.environ.setdefault("SECRET_KEY", "test-only-secret-not-used-outside-tests")
 # backend/.env would otherwise win, and the suite would run against a
 # developer's actual database -- the background loops started by TestClient
 # write to whatever this resolves to.
-_TEST_DB = Path(__file__).resolve().parent.parent / "test_locus.db"
+_TEST_DB = (
+    Path(__file__).resolve().parent.parent
+    # One file per shard, so that test files can run side by side.
+    / ("test_locus" + os.environ.get("LOCUS_TEST_SHARD", "") + ".db")
+)
 os.environ["DATABASE_URL"] = f"sqlite:///{_TEST_DB.as_posix()}"
 
 # Dropped between runs so the file cannot outlive a schema change. It is

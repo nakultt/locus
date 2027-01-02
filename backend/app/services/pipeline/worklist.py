@@ -32,6 +32,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app import models, schemas
+from app.services.pipeline.task_progress import newest_releases
 
 logger = logging.getLogger(__name__)
 
@@ -557,6 +558,90 @@ def build(db: Session, *, owner_id: int) -> schemas.Worklist:
             # Nobody said this; it is the absence of anyone saying anything.
             from_human=False,
         ))
+
+    # --- On the way to production ----------------------------------------
+    for release in newest_releases(db, owner_id):
+        if release.state not in ("blocked", "failed", "rolled_back"):
+            continue
+        who = release.who or "The DevOps team"
+        key = release.ticket_key or f"{release.repo}#{release.pr_number}"
+        # Only a failure is something code can mend.
+        handled = release.state == "failed" and _agent_handles(
+            db, owner_id=owner_id, repo=release.repo,
+            ticket_key=release.ticket_key, trigger="deploy", cache=agent_cache,
+        )
+        task = task_for(key, release.repo, release.title)
+        task.items.append(schemas.WorklistItem(
+            kind=schemas.WorklistKind.deploy_stopped,
+            blocked_on_you=not handled,
+            repo=release.repo,
+            pr_number=release.pr_number,
+            pr_url=release.link or release.url,
+            headline={
+                "blocked": f"{who} says the deployment is blocked",
+                "failed": "The deployment failed",
+                "rolled_back": "Production went back to a version without this",
+            }[release.state],
+            quotes=[release.detail] if release.detail else [],
+            actor=release.who,
+            age_hours=_age_hours(release.changed_at),
+            from_human=who != "GitHub",
+        ))
+
+    # --- What the agent waits for ----------------------------------------
+    for asked in (
+        db.query(models.AgentInquiry)
+        .filter(
+            models.AgentInquiry.owner_id == owner_id,
+            models.AgentInquiry.answered_at.is_(None),
+        )
+        .all()
+    ):
+        parts = json.loads(asked.parts_json or "[]")
+        task_for(asked.ticket_key, "", None).items.append(schemas.WorklistItem(
+            kind=schemas.WorklistKind.asked,
+            blocked_on_you=True,
+            repo="",
+            pr_number=0,
+            headline=(
+                "The agent wants to split this" if parts
+                else "The agent has a question"
+            ),
+            detail=[f"{p['repo']}: {p['title']}" for p in parts],
+            quotes=[] if parts else [asked.body],
+            age_hours=_age_hours(asked.at),
+            from_human=False,
+        ))
+
+    by_ident = {(r.repo.lower(), r.pr_number): r for r in reviews}
+    for trouble in (
+        db.query(models.PullTrouble)
+        .filter(
+            models.PullTrouble.owner_id == owner_id, models.PullTrouble.yours == 1
+        )
+        .all()
+    ):
+        # Merged or closed since, and nobody has to repair it any more.
+        review = by_ident.get((trouble.repo.lower(), trouble.pr_number))
+        if review is None:
+            continue
+        what = (
+            "It conflicts with the main branch" if trouble.kind == "conflict"
+            else "Its checks fail"
+        )
+        task_for(_task_key(review), review.repo, review.pr_title).items.append(
+            schemas.WorklistItem(
+                kind=schemas.WorklistKind.stuck,
+                blocked_on_you=True,
+                repo=trouble.repo,
+                pr_number=trouble.pr_number,
+                pr_url=review.pr_url,
+                headline=f"{what}, and the agent did not get it fixed",
+                quotes=[trouble.detail] if trouble.detail else [],
+                age_hours=_age_hours(trouble.at),
+                from_human=False,
+            )
+        )
 
     # --- Delivery --------------------------------------------------------
     for event in failed_sends:

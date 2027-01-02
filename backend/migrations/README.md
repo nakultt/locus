@@ -31,6 +31,8 @@ uv run python migrations/014_job_recovery.py
 | `012_task_context.py` | `communication_events.ticket_key`, `pr_reviews.ticket_keys` |
 | `013_global_context_docs.py` | `pr_agent_defaults.context_doc_ids` |
 | `014_job_recovery.py` | `pr_jobs.started_at`, `pr_jobs.attempts` |
+| `015`–`031` | See the docstring at the top of each script |
+| `032_tasks_releases_inbox.py` | The record of each work item, releases, agent questions and parts, the Slack inbox, and their settings |
 
 A migration that added `users.encrypted_gemini_key` was removed when Locus moved to
 local-only inference. Fresh databases never create the column; existing ones have it dropped

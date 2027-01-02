@@ -120,10 +120,16 @@ async def get_task_board(
     return board
 
 
-def _find_card(board: schemas.TaskBoard, task_key: str) -> schemas.TaskCard | None:
+def _find_card(
+    board: schemas.TaskBoard, task_key: str, *, finished: bool = False
+) -> schemas.TaskCard | None:
+    """`finished` also looks among finished work: to be read, never acted on."""
     return next(
         (
-            card for card in (board.needs_you + board.in_flight)
+            card for card in (
+                *board.needs_you, *board.in_flight,
+                *(board.recently_done if finished else ()),
+            )
             if card.key == task_key
         ),
         None,
@@ -152,10 +158,11 @@ async def get_task_detail(
     """
     integration_configs = get_integration_configs(db, current_user.id)
     board = await task_board.build(
-        db, owner_id=current_user.id, integration_configs=integration_configs
+        db, owner_id=current_user.id, integration_configs=integration_configs,
+        also=task_key,
     )
 
-    card = _find_card(board, task_key)
+    card = _find_card(board, task_key, finished=True)
     if card is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Task not found"
@@ -419,6 +426,7 @@ async def get_task_attempts(
             model=row.model,
             context_mode=row.context_mode,
             opened=bool(row.opened),
+            noted=bool(row.noted),
             error=row.error,
             files_changed=row.files_changed,
             lines_changed=row.lines_changed,
@@ -554,7 +562,11 @@ async def author_task(
         pr_url=result.pr_url,
         branch=result.branch,
         attempt=attempt,
-        attempts_remaining=max(0, settings.autonomous_max_rounds + 1 - attempt),
+        attempts_remaining=max(
+            0,
+            settings.autonomous_max_rounds + 1
+            - authoring.tries_spent(db, current_user.id, task_key),
+        ),
         driver=result.driver,
         model=result.model,
         files_changed=result.files_changed,
@@ -573,6 +585,7 @@ _REFUSAL_STATUS = {
     "mode_off": status.HTTP_409_CONFLICT,
     "no_driver": status.HTTP_503_SERVICE_UNAVAILABLE,
     "cap": status.HTTP_429_TOO_MANY_REQUESTS,
+    "busy": status.HTTP_409_CONFLICT,
 }
 
 

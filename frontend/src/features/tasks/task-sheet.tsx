@@ -41,6 +41,13 @@ import { useToast } from "@/components/ui/toast";
 import { AnalysisView } from "./analysis";
 import { MessageRow, WorklistItemRow } from "./messages";
 import { TaskProgress } from "./pipeline";
+import {
+  HistoryList,
+  InquiryCard,
+  NotesCard,
+  PartsCard,
+  SummaryCard,
+} from "./record";
 import { OUTCOME_LABEL, REVIEW_STATE, TASK_STAGE } from "./shared";
 
 /**
@@ -84,12 +91,17 @@ const normalise = (detail: TaskDetail): TaskDetail => ({
   })),
   reviewer_contacts: detail.reviewer_contacts ?? [],
   qa_recipients: detail.qa_recipients ?? [],
+  history: detail.history ?? [],
+  markdown: detail.markdown ?? "",
 });
 
 const TRIGGER_LABEL: Record<string, string> = {
   initial: "first attempt",
   changes_requested: "after a reviewer asked for changes",
   qa_rejected: "after the testing team rejected it",
+  checks_failed: "repairing failed checks",
+  conflict: "resolving a conflict",
+  deploy_failed: "after a failed deployment",
 };
 
 export function TaskSheet({
@@ -97,11 +109,13 @@ export function TaskSheet({
   open,
   onClose,
   onChanged,
+  onOpenTask,
 }: {
   card: TaskCard | null;
   open: boolean;
   onClose: () => void;
   onChanged: () => void;
+  onOpenTask: (key: string) => void;
 }) {
   const toast = useToast();
   const [tab, setTab] = useState<Tab>("overview");
@@ -284,6 +298,32 @@ export function TaskSheet({
       }
     >
       <div className="space-y-6">
+        <SummaryCard card={card} history={detail?.history ?? []} />
+
+        {detail?.problem && (
+          <Notice
+            tone="warning"
+            icon={<AlertTriangle aria-hidden />}
+            title="Not everything about this task could be read"
+          >
+            {detail.problem}
+          </Notice>
+        )}
+
+        {card.inquiry && card.stage !== "done" && card.stage !== "live" && (
+          <InquiryCard
+            key={`${card.key}:${card.inquiry.id}`}
+            taskKey={card.key}
+            inquiry={card.inquiry}
+            onChanged={() => {
+              onChanged();
+              load();
+            }}
+          />
+        )}
+
+        <PartsCard card={card} onOpenTask={onOpenTask} />
+
         <TaskProgress stages={card.stages} />
 
         <div className="border-b border-line">
@@ -304,7 +344,24 @@ export function TaskSheet({
         ) : (
           <>
             {tab === "overview" && (
-              <OverviewTab card={card} detail={detail} />
+              <>
+                <OverviewTab card={card} detail={detail} />
+                {detail && (
+                  <>
+                    <NotesCard
+                      key={`notes:${card.key}`}
+                      taskKey={card.key}
+                      history={detail.history}
+                      onChanged={load}
+                    />
+                    <HistoryList
+                      key={`history:${card.key}`}
+                      history={detail.history}
+                      markdown={detail.markdown}
+                    />
+                  </>
+                )}
+              </>
             )}
 
             {tab === "analysis" && (
@@ -359,6 +416,8 @@ export function TaskSheet({
                       { value: "review", label: "Review" },
                       { value: "qa", label: "Testing" },
                       { value: "context", label: "Context" },
+                      { value: "deploy", label: "Deployment" },
+                      { value: "asked", label: "Questions" },
                     ]}
                   />
                 </div>
@@ -408,14 +467,19 @@ function OverviewTab({
   card: TaskCard;
   detail: TaskDetail | null;
 }) {
+  // A question from the agent has its own card above, with room to answer.
+  const items = (card.items ?? []).filter((item) => item.kind !== "asked");
+
   return (
     <div className="space-y-6">
       {/* What is waiting on you, first. */}
-      {(card.items ?? []).length > 0 && (
+      {items.length > 0 && (
         <Panel tone="accent" className="p-4">
-          <Kicker className="text-accent-strong">Needs you</Kicker>
+          <Kicker className="text-accent-strong">
+            {card.needs_you ? "Needs you" : "Waiting on others"}
+          </Kicker>
           <div className="mt-3 space-y-4">
-            {(card.items ?? []).map((item, i) => (
+            {items.map((item, i) => (
               <WorklistItemRow key={i} item={item} />
             ))}
           </div>

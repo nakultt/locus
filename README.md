@@ -519,6 +519,28 @@ Threads stop being watched after 14 days.
 The reply text reaches a model whose verdict drives state changes, so the
 classifier has no tools bound — it returns a verdict and nothing else.
 
+### From assignment to production
+
+Locus keeps one record per work item from the moment it is assigned: the text, comments, Slack
+discussion, your notes, reviews, tests and deployments. Opening a task shows what is going on, whose
+move it is and what comes next. "Chat with the agent" answers questions about that one task.
+
+| Setting (Automation) | What it does |
+|---|---|
+| Staging environment | Testers are asked once staging has the change, not at the merge |
+| DevOps channel and names | Who is asked to deploy a tested change |
+| Production environment | The GitHub environment checked for the change, and for a rollback |
+
+The coding agent can ask a question when a ticket is unclear, propose to split large work, and repair
+failing checks, conflicts and failed deployments on work it was given. It works on two tasks at once
+unless you change that.
+
+The Inbox lists Slack messages written to you or tagging you, including those from while Locus was
+off. It needs the Slack user token. With "Answer questions about my tasks" on, Locus replies to a
+colleague who asks about a ticket, signed as answering for you. That is off by default.
+
+Existing databases need `migrations/032_tasks_releases_inbox.py`.
+
 ### Two modes: who writes the code
 
 Every setting resolves through `app/services/pipeline/agent_settings.py`, which is the sole arbiter of what

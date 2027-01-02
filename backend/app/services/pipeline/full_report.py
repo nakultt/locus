@@ -66,6 +66,8 @@ _LOOP_LABEL = {
     "context": "Context gathering",
     "review": "Senior dev review",
     "qa": "Testing team",
+    "deploy": "DevOps team",
+    "asked": "Questions from colleagues",
 }
 
 _REVIEW_STATE = {

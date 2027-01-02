@@ -617,3 +617,43 @@ class TestSeniorDevApprovedMergedAndSentToQA:
         card = (board.needs_you + board.in_flight)[0]
 
         assert card.stage is schemas.TaskStage.done
+
+
+class TestOldWorkOpens:
+    """Work that left the board opens from the search, for its owner alone."""
+
+    async def _build(self, db, monkeypatch, owner_id, **kw):
+        async def nothing(_configs, *, done=False):
+            return [], []
+
+        monkeypatch.setattr(task_board, "fetch_assigned", nothing)
+        return await task_board.build(
+            db, owner_id=owner_id, integration_configs={}, **kw
+        )
+
+    def _track(self, db, owner_id, status):
+        db.add(models.TrackedTask(
+            owner_id=owner_id, ticket_key="acme/old#7", source="github",
+            repo="acme/old", number=7, title="Old work", status=status,
+        ))
+        db.commit()
+
+    async def test_finished_work_opens_and_the_board_stays_empty(self, db, monkeypatch):
+        self._track(db, 1, "closed")
+        board = await self._build(db, monkeypatch, 1, also="ACME/old#7")
+        assert [c.key for c in board.recently_done] == ["acme/old#7"]
+        assert board.recently_done[0].stage is schemas.TaskStage.done
+
+        plain = await self._build(db, monkeypatch, 1)
+        assert not (plain.recently_done or plain.in_flight or plain.needs_you)
+
+    async def test_it_is_not_opened_for_another_account(self, db, monkeypatch):
+        self._track(db, 1, "closed")
+        board = await self._build(db, monkeypatch, 2, also="acme/old#7")
+        assert not (board.recently_done or board.in_flight or board.needs_you)
+
+    async def test_open_work_given_to_someone_else_is_not_finished(self, db, monkeypatch):
+        self._track(db, 1, "open")
+        board = await self._build(db, monkeypatch, 1, also="acme/old#7")
+        assert not board.recently_done
+        assert [c.key for c in (*board.needs_you, *board.in_flight)] == ["acme/old#7"]

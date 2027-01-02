@@ -1,10 +1,11 @@
 """
 The automatic retries, and the handoff when the bound runs out.
 
-Two triggers reach this: a reviewer requesting changes, and the testing team
-rejecting a merged change. Both are the pipeline saying "this is not done",
-which is exactly what an authoring attempt answers -- and both funnel through
-one function so the two cannot drift into behaving differently.
+A reviewer requesting changes, the testing team rejecting a merged change,
+failing checks, a conflict and a failed deployment all reach this. Each is the
+pipeline saying "this is not done", which is exactly what an authoring attempt
+answers -- and they funnel through one function so they cannot drift into
+behaving differently.
 
 The QA retry deliberately opens a *new* pull request. That is what
 `work_item.resolve_key` and `sibling_reviews` were built for: the new PR
@@ -14,14 +15,17 @@ the work came back.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app import models, schemas
-from app.services.authoring import authoring
+from app.services.authoring import asking, authoring, hands
 from app.services.integrations import github_pr
-from app.services.pipeline import comms_log, context_brief, work_item
+from app.services.pipeline import comms_log, context_brief, task_record, work_item
+from app.services.pipeline.agent_settings import resolve_settings
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +42,7 @@ async def maybe_retry(
     trigger: str,
     slack_channel: str | None = None,
     rejection: str | None = None,
+    failure: str | None = None,
 ) -> authoring.AuthoringResult | None:
     """
     Take another swing at this work item, or hand it back, or hold silently.
@@ -56,6 +61,37 @@ async def maybe_retry(
     if driver.name == "none":
         return None
 
+    # Waited for rather than refused: a review or a rejection that arrives while
+    # a run is going must not be lost.
+    async with hands.holding(owner_id, ticket_key, wait=True):
+        return await _retry(
+            db, driver, owner_id=owner_id, repo=repo, pr_number=pr_number,
+            ticket_key=ticket_key, settings=settings,
+            integration_configs=integration_configs, trigger=trigger,
+            slack_channel=slack_channel, rejection=rejection, failure=failure,
+        )
+
+
+async def _retry(
+    db: Session,
+    driver,
+    *,
+    owner_id: int,
+    repo: str,
+    pr_number: int,
+    ticket_key: str,
+    settings,
+    integration_configs: dict,
+    trigger: str,
+    slack_channel: str | None,
+    rejection: str | None,
+    failure: str | None,
+) -> authoring.AuthoringResult | None:
+    """`maybe_retry`, with the work item held."""
+    repairing = trigger in authoring.REPAIR_TRIGGERS
+    # These push to the pull request they are about. The others open a new one.
+    continuing = repairing or trigger == "changes_requested"
+
     retry, reason = authoring.should_retry(
         db,
         owner_id=owner_id,
@@ -65,7 +101,8 @@ async def maybe_retry(
         # A changes-requested rework pushes to the pull request the reviewer
         # is already reading, so it opens nothing and the throughput cap has
         # nothing to protect. A QA rejection does open one, and is capped.
-        continuing=trigger == "changes_requested",
+        continuing=continuing,
+        repairing=repairing,
     )
 
     if not retry:
@@ -103,18 +140,27 @@ async def maybe_retry(
     # state among *unmerged* pull requests.
     continue_branch = (
         await head_branch(repo, pr_number, integration_configs)
-        if trigger == "changes_requested"
+        if continuing
         else None
     )
+    if repairing and not continue_branch:
+        # A repair of a branch nobody can name would open a second pull request.
+        return None
+
+    await _gather(db, owner_id, ticket_key, integration_configs)
+    answers = asking.answers(db, owner_id, ticket_key)
+    spent = authoring.tries_spent(db, owner_id, ticket_key)
 
     request = authoring.AuthoringRequest(
         ticket_key=ticket_key,
         title=bare_title(
             (review.pr_title if review else None) or ticket_key, ticket_key
         ),
+        description=_description(db, owner_id, ticket_key),
         repo=repo,
         existing_branch=continue_branch,
-        context=_context(db, owner_id, repo, pr_number, ticket_key),
+        context=_brief(db, owner_id, ticket_key, repo, pr_number)
+        or _context(db, owner_id, repo, pr_number, ticket_key),
         asks=authoring.gather_asks(
             db, owner_id=owner_id, ticket_key=ticket_key,
             repo=repo, pr_number=pr_number,
@@ -122,12 +168,18 @@ async def maybe_retry(
         rejection=rejection,
         attempt=attempt,
         trigger=trigger,
+        failure=failure,
+        answers=answers,
+        # A repair is the one thing that is clear. What cannot be fixed here is
+        # said instead.
+        may_ask=len(answers) < asking.ASKS and not repairing,
         settings={
             "source_path": settings.source_path,
             "prepare_command": settings.prepare_command,
             "test_command": settings.test_command,
-            "attempts_remaining": max(
-                0, settings.autonomous_max_rounds + 1 - attempt
+            # A repair that still fails the test gate is never pushed.
+            "attempts_remaining": 1 if repairing else max(
+                0, settings.autonomous_max_rounds - spent
             ),
         },
     ).scoped()
@@ -137,7 +189,7 @@ async def maybe_retry(
     started = authoring.begin_attempt(db, owner_id=owner_id, request=request)
 
     try:
-        result = await driver.author(request, integration_configs)
+        result = await _drive(driver, request, integration_configs)
     except Exception as exc:
         logger.warning("Authoring retry failed for %s: %s", ticket_key, exc)
         result = authoring.AuthoringResult(
@@ -162,7 +214,15 @@ async def maybe_retry(
         )
         return result
 
-    if not result.opened:
+    issue = asking.issue_of(ticket_key)
+    await asking.after_run(
+        db, owner_id=owner_id, ticket_key=ticket_key, result=result, repo=repo,
+        title=request.title,
+        url=f"https://github.com/{issue[0]}/issues/{issue[1]}" if issue else "",
+        integration_configs=integration_configs,
+    )
+
+    if not result.opened and not result.noted and not repairing:
         # The attempt is spent either way. Check whether that was the last one
         # and hand it back now rather than waiting for the next event, which
         # may never come.
@@ -280,6 +340,57 @@ async def _hand_back(
         outcome="handed_back",
         succeeded=sent,
     )
+
+
+async def _drive(
+    driver, request: authoring.AuthoringRequest, integration_configs: dict
+) -> authoring.AuthoringResult:
+    """
+    Run the driver on a thread of its own.
+
+    It blocks for minutes on git and on the configured commands, and the event
+    loop serves every request and every other run. The thread carries this
+    account's bound settings with it.
+    """
+    return await asyncio.to_thread(
+        lambda: asyncio.run(driver.author(request, integration_configs))
+    )
+
+
+async def _gather(
+    db: Session, owner_id: int, ticket_key: str, integration_configs: dict
+) -> None:
+    """Read what is new about the work item before it is written."""
+    try:
+        await task_record.gather(
+            db, owner_id=owner_id, ticket_key=ticket_key,
+            integration_configs=integration_configs,
+        )
+    except Exception as exc:
+        db.rollback()
+        logger.warning("Could not read what is new about %s: %s", ticket_key, exc)
+
+
+def _brief(
+    db: Session, owner_id: int, ticket_key: str, repo: str, pr_number: int
+) -> str:
+    """The work item's record as the agent may see it, or nothing."""
+    try:
+        return task_record.brief(
+            db, owner_id=owner_id, ticket_key=ticket_key, repo=repo,
+            pr_number=pr_number, reader=task_record.Reader.agent,
+        )
+    except Exception as exc:
+        logger.warning("No record of %s for the agent: %s", ticket_key, exc)
+        return ""
+
+
+def _description(db: Session, owner_id: int, ticket_key: str) -> str | None:
+    try:
+        return task_record.description(db, owner_id=owner_id, ticket_key=ticket_key)
+    except Exception as exc:
+        logger.warning("No description of %s: %s", ticket_key, exc)
+        return None
 
 
 def bare_title(title: str, ticket_key: str) -> str:
@@ -597,6 +708,29 @@ async def start_for_card(
             "Automation > Agent runtime, or set LOCUS_AUTHORING_DRIVER.",
         )
 
+    try:
+        async with hands.holding(owner_id, card.key):
+            return await _start(
+                db, driver, owner_id=owner_id, card=card, repo=repo,
+                settings=settings, integration_configs=integration_configs,
+                doc_url_hook=doc_url_hook,
+            )
+    except hands.Busy as busy:
+        raise StartRefused("busy", str(busy)) from None
+
+
+async def _start(
+    db: Session,
+    driver,
+    *,
+    owner_id: int,
+    card: schemas.TaskCard,
+    repo: str,
+    settings,
+    integration_configs: dict,
+    doc_url_hook,
+) -> tuple[authoring.AuthoringResult, int, str]:
+    """`start_for_card`, with the work item held."""
     # A rework continues the pull request the reviewer already read; anything
     # else cuts a fresh branch. `head_branch` returning None falls back to the
     # previous behaviour, which is worse but is not a lost attempt.
@@ -629,6 +763,8 @@ async def start_for_card(
     continuing_repo = continuing.repo if continuing else repo
     continuing_pr_num = continuing.pr_number if continuing else None
 
+    await _gather(db, owner_id, card.key, integration_configs)
+
     asks = authoring.gather_asks(
         db, owner_id=owner_id, ticket_key=card.key,
         repo=continuing_repo, pr_number=continuing_pr_num,
@@ -659,6 +795,11 @@ async def start_for_card(
         else ("qa_rejected" if rejection else "initial")
     )
 
+    answers = asking.answers(db, owner_id, card.key)
+    spent = authoring.tries_spent(db, owner_id, card.key)
+    # Only a first try at something not split, or proposed, before.
+    whole = trigger != "initial" or spent or not asking.may_split(db, owner_id, card.key)
+
     request = authoring.AuthoringRequest(
         # The stored title is a previous run's output and already carries the
         # key the driver re-adds, so it is stripped before going back out.
@@ -668,13 +809,18 @@ async def start_for_card(
             else card.title
         ),
         ticket_key=card.key,
-        description=card.description,
+        description=card.description
+        or (None if trigger == "initial" else _description(db, owner_id, card.key)),
         repo=repo,
         existing_branch=(
             continue_branch
             or (card.linked_branches[0].name if card.linked_branches else None)
         ),
-        context=context_for(db, owner_id, card.key, card),
+        context=_brief(db, owner_id, card.key, continuing_repo, continuing_pr_num or 0)
+        or context_for(db, owner_id, card.key, card),
+        answers=answers,
+        may_ask=len(answers) < asking.ASKS,
+        may_split=[] if whole else asking.watched_repos(db, owner_id),
         asks=asks,
         rejection=rejection,
         attempt=attempt,
@@ -690,7 +836,7 @@ async def start_for_card(
             # opens nothing and retries, on the last one it opens the pull
             # request anyway with the failure stated.
             "attempts_remaining": max(
-                0, settings.autonomous_max_rounds + 1 - attempt
+                0, settings.autonomous_max_rounds - spent
             ),
             "doc_url": doc_url,
         },
@@ -702,7 +848,7 @@ async def start_for_card(
     started = authoring.begin_attempt(db, owner_id=owner_id, request=request)
 
     try:
-        result = await driver.author(request, integration_configs)
+        result = await _drive(driver, request, integration_configs)
     except Exception as exc:
         # The board endpoint let this propagate as a 500. A sweep cannot: one
         # ticket whose driver raised must not stop the rest, and the attempt is
@@ -724,4 +870,91 @@ async def start_for_card(
             reason=result.hand_back_reason,
         )
 
+    await asking.after_run(
+        db, owner_id=owner_id, ticket_key=card.key, result=result, repo=repo,
+        title=card.title, url=card.url, integration_configs=integration_configs,
+    )
+
     return result, attempt, trigger
+
+
+# --- from the agent's queue ------------------------------------------------
+
+
+def settings_of(db: Session, owner_id: int, repo: str | None, ticket_key: str):
+    """The settings a run on this repository and work item resolves to."""
+    registration = None
+    if repo:
+        registration = db.query(models.RepoWebhook).filter(
+            func.lower(models.RepoWebhook.repo) == repo.lower(),
+            models.RepoWebhook.owner_id == owner_id,
+        ).first()
+    return resolve_settings(db, owner_id, registration, ticket_key=ticket_key)
+
+
+async def start_for_key(
+    db: Session, *, owner_id: int, ticket_key: str, integration_configs: dict
+) -> None:
+    """Write a work item now: its question was answered, or it is kept whole."""
+    from app.services.pipeline import task_board
+
+    board = await task_board.build(
+        db, owner_id=owner_id, integration_configs=integration_configs
+    )
+    card = next(
+        (
+            c for c in [*board.needs_you, *board.in_flight]
+            if c.key.lower() == ticket_key.lower()
+        ),
+        None,
+    )
+    if card is None:
+        logger.info("The agent did not go on with %s: it is not on the board", ticket_key)
+        return
+
+    repo = card.pull_requests[0].repo if card.pull_requests else repo_from_card(card)
+    try:
+        await start_for_card(
+            db,
+            owner_id=owner_id,
+            card=card,
+            settings=settings_of(db, owner_id, repo, card.key),
+            integration_configs=integration_configs,
+        )
+    except StartRefused as refused:
+        logger.info("The agent did not go on with %s: %s", ticket_key, refused.detail)
+
+
+async def repair(
+    db: Session,
+    *,
+    owner_id: int,
+    repo: str,
+    pr_number: int,
+    ticket_key: str,
+    trigger: str,
+    failure: str | None,
+    integration_configs: dict,
+) -> None:
+    """Failing checks, a conflict or a failed deployment, if the account allows it."""
+    settings = settings_of(db, owner_id, repo, ticket_key)
+    allowed = (
+        settings.auto_start_on_deploy
+        if trigger == "deploy_failed"
+        else settings.auto_start_on_checks
+    )
+    if settings.authoring_mode != "autonomous" or not allowed:
+        return
+
+    await maybe_retry(
+        db,
+        owner_id=owner_id,
+        repo=repo,
+        pr_number=pr_number,
+        ticket_key=ticket_key,
+        settings=settings,
+        integration_configs=integration_configs,
+        trigger=trigger,
+        slack_channel=settings.review_slack_channel or settings.slack_channel,
+        failure=failure,
+    )

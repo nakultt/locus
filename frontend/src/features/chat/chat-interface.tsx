@@ -29,6 +29,7 @@ import {
   useConversations,
 } from "@/features/chat/conversation-rail";
 import {
+  addTaskNote,
   checkLLMStatus,
   getConversationMessages,
   streamChatMessage,
@@ -40,6 +41,7 @@ import { Avatar } from "@/components/ui/avatar";
 import { Button, IconButton } from "@/components/ui/button";
 import { Dialog, Sheet } from "@/components/ui/overlay";
 import { Notice } from "@/components/ui/surface";
+import { useToast } from "@/components/ui/toast";
 import { cn } from "@/lib/utils";
 
 /**
@@ -104,6 +106,13 @@ const SERVICE_ICON: Record<string, React.ReactNode> = {
 
 const iconFor = (service: string): React.ReactNode =>
   SERVICE_ICON[service?.toLowerCase()] ?? <Wrench className={ICON_CLASS} />;
+
+const ABOUT_TASK = [
+  "What is happening with this task right now?",
+  "What did the reviewers and testers ask for?",
+  "What has the agent tried, and what went wrong?",
+  "What was agreed in Slack and on the issue?",
+].map((label) => ({ icon: Ticket, label }));
 
 const SUGGESTIONS = [
   {
@@ -241,6 +250,7 @@ function Composer({
   busy,
   smart,
   onSmartChange,
+  onTell,
 }: {
   value: string;
   onChange: (v: string) => void;
@@ -249,6 +259,8 @@ function Composer({
   busy: boolean;
   smart: boolean;
   onSmartChange: (v: boolean) => void;
+  /** Only in a conversation about a work item. */
+  onTell?: () => void;
 }) {
   const ref = useRef<HTMLTextAreaElement>(null);
 
@@ -313,6 +325,17 @@ function Composer({
             <Square className="fill-current" />
           </IconButton>
         ) : (
+          <>
+          {onTell && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={onTell}
+              disabled={!value.trim()}
+            >
+              Tell the agent
+            </Button>
+          )}
           <IconButton
             label="Send"
             variant="primary"
@@ -321,6 +344,7 @@ function Composer({
           >
             <ArrowUp />
           </IconButton>
+          </>
         )}
       </div>
     </div>
@@ -331,8 +355,10 @@ function Composer({
 
 export function ChatInterface({
   conversationId: initialConversationId,
+  taskKey: askedTaskKey,
 }: {
   conversationId?: number;
+  taskKey?: string;
 }) {
   const { user } = useAuth();
   const router = useRouter();
@@ -351,6 +377,30 @@ export function ChatInterface({
   const [conversationId, setConversationId] = useState<number | undefined>(
     initialConversationId
   );
+
+  // The address names the task until the conversations have loaded.
+  const taskKey =
+    conversations.find((c) => c.id === conversationId)?.task_key ??
+    (conversationId === initialConversationId ? askedTaskKey : undefined);
+  const toast = useToast();
+
+  // The agent reads it the next time it works on the task.
+  const tellAgent = async () => {
+    const text = input.trim();
+    if (!taskKey || !text) return;
+    try {
+      await addTaskNote(taskKey, text);
+      setInput("");
+      toast.success(
+        "Kept with the task. The agent reads it the next time it works on this."
+      );
+    } catch (e) {
+      toast.error(
+        "Could not save the note",
+        e instanceof Error ? e.message : undefined
+      );
+    }
+  };
 
   const endRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<(() => void) | null>(null);
@@ -625,10 +675,17 @@ export function ChatInterface({
               "New conversation"}
           </p>
 
+          {taskKey && (
+            <Button asChild variant="secondary" size="sm" className="ml-auto">
+              <Link href={`/tasks?task=${encodeURIComponent(taskKey)}`}>
+                Open the task
+              </Link>
+            </Button>
+          )}
           <Button
             variant="ghost"
             size="sm"
-            className="ml-auto"
+            className={taskKey ? undefined : "ml-auto"}
             onClick={() => router.push("/chatbot")}
           >
             New chat
@@ -644,7 +701,7 @@ export function ChatInterface({
                 Loading conversation…
               </div>
             ) : empty ? (
-              <Welcome onPick={(text) => send(text)} />
+              <Welcome taskKey={taskKey} onPick={(text) => send(text)} />
             ) : (
               <div className="space-y-6">
                 {messages.map((m) => (
@@ -711,6 +768,7 @@ export function ChatInterface({
               busy={busy}
               smart={smart}
               onSmartChange={setSmart}
+              onTell={taskKey ? tellAgent : undefined}
             />
           </div>
         </div>
@@ -773,7 +831,13 @@ export function ChatInterface({
  * product connects to, which is the entire reason to use this over any other
  * chat window.
  */
-function Welcome({ onPick }: { onPick: (text: string) => void }) {
+function Welcome({
+  taskKey,
+  onPick,
+}: {
+  taskKey?: string;
+  onPick: (text: string) => void;
+}) {
   return (
     <div className="flex flex-col items-center py-12 text-center sm:py-20">
       <span
@@ -783,15 +847,16 @@ function Welcome({ onPick }: { onPick: (text: string) => void }) {
         <Sparkles className="size-5 text-accent-strong" />
       </span>
       <h2 className="mt-5 text-[1.75rem] leading-tight tracking-[-0.026em] text-ink">
-        What do you need?
+        {taskKey ? `About ${taskKey}` : "What do you need?"}
       </h2>
       <p className="mt-2 max-w-md text-sm leading-relaxed text-muted">
-        Locus can read and act across every tool you have connected — GitHub,
-        Jira, Slack, Linear and Google Workspace.
+        {taskKey
+          ? "Ask anything about it. To pass an instruction to the coding agent, type it and press Tell the agent."
+          : "Locus can read and act across every tool you have connected — GitHub, Jira, Slack, Linear and Google Workspace."}
       </p>
 
       <div className="mt-8 grid w-full max-w-xl gap-2 sm:grid-cols-2">
-        {SUGGESTIONS.map((s) => (
+        {(taskKey ? ABOUT_TASK : SUGGESTIONS).map((s) => (
           <button
             key={s.label}
             type="button"

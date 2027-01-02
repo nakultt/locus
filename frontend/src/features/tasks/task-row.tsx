@@ -36,7 +36,7 @@ export function TaskRow({
   onOpen: () => void;
 }) {
   const stage = TASK_STAGE[card.stage] ?? TASK_STAGE.assigned;
-  const settled = card.stage === "done";
+  const settled = card.stage === "done" || card.stage === "live";
 
   return (
     /* A container with a stretched button rather than one big <button>.

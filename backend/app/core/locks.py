@@ -45,6 +45,12 @@ CALENDAR_LOCK = 8_417_003
 # open two for the same ticket -- the duplicate-PR failure the rework fix
 # exists to prevent, arriving from a different direction.
 ASSIGNMENT_LOCK = 8_417_004
+# Each of these ends in a message to a person or a run of the agent, so two
+# instances sweeping would say or start everything twice.
+RELEASE_LOCK = 8_417_005
+UPKEEP_LOCK = 8_417_006
+GATHER_LOCK = 8_417_007
+INBOX_LOCK = 8_417_008
 
 
 def _supports_advisory_locks() -> bool:

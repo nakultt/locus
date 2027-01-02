@@ -14,5 +14,13 @@ export function ChatRoute() {
   const searchParams = useSearchParams();
   const id = searchParams.get("id");
 
-  return <ChatInterface conversationId={id ? parseInt(id, 10) : undefined} />;
+  // Set when the conversation was opened from a work item.
+  const taskKey = searchParams.get("task") ?? undefined;
+
+  return (
+    <ChatInterface
+      conversationId={id ? parseInt(id, 10) : undefined}
+      taskKey={taskKey}
+    />
+  );
 }

@@ -344,6 +344,27 @@ def create_conversation(
     return db_conversation
 
 
+def conversation_about(
+    db: Session, user_id: int, task_key: str, title: str
+) -> models.Conversation:
+    """The one conversation about a work item, made the first time it is asked for."""
+    found = (
+        db.query(models.Conversation)
+        .filter(
+            models.Conversation.owner_id == user_id,
+            models.Conversation.task_key == task_key,
+        )
+        .order_by(models.Conversation.id)
+        .first()
+    )
+    if found is None:
+        found = models.Conversation(owner_id=user_id, task_key=task_key, title=title[:255])
+        db.add(found)
+        db.commit()
+        db.refresh(found)
+    return found
+
+
 def get_conversation(db: Session, conversation_id: int) -> models.Conversation | None:
     """Get a conversation by ID."""
     return db.query(models.Conversation).filter(
