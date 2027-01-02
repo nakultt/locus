@@ -877,3 +877,140 @@ async def post_inline_comments(
                 )
 
     return posted, notes
+
+
+# ============== Issues and failing checks, for the coding agent ==============
+
+# Failing checks described, and how much of one job's log is kept.
+_FAILED_CHECKS = 3
+_LOG_CHARS = 4000
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+async def get_authenticated_login(token: str) -> str:
+    """The login the token belongs to."""
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        response = await client.get(f"{GITHUB_API_BASE}/user", headers=_headers(token))
+        response.raise_for_status()
+        return response.json()["login"]
+
+
+async def list_issue_comments(token: str, repo: str, number: int) -> list[dict]:
+    """Every comment on an issue, oldest first."""
+    comments: list[dict] = []
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        # Bounded: a thread past a thousand comments is not where an answer is.
+        for page in range(1, 11):
+            response = await client.get(
+                f"{GITHUB_API_BASE}/repos/{repo}/issues/{number}/comments",
+                headers=_headers(token),
+                params={"per_page": 100, "page": page},
+            )
+            response.raise_for_status()
+            batch = response.json()
+            comments += batch
+            if len(batch) < 100:
+                break
+    return comments
+
+
+async def create_issue_comment(token: str, repo: str, number: int, body: str) -> None:
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        response = await client.post(
+            f"{GITHUB_API_BASE}/repos/{repo}/issues/{number}/comments",
+            headers=_headers(token),
+            json={"body": body},
+        )
+        response.raise_for_status()
+
+
+async def create_issue(token: str, repo: str, title: str, body: str, assignee: str) -> int:
+    """Open an issue and give it to somebody. Returns its number."""
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        response = await client.post(
+            f"{GITHUB_API_BASE}/repos/{repo}/issues",
+            headers=_headers(token),
+            json={"title": title, "body": body, "assignees": [assignee]},
+        )
+        response.raise_for_status()
+        return response.json()["number"]
+
+
+async def close_issue(token: str, repo: str, number: int, comment: str) -> bool:
+    """Close an open issue, saying why. False when it was closed already."""
+    url = f"{GITHUB_API_BASE}/repos/{repo}/issues/{number}"
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        current = await client.get(url, headers=_headers(token))
+        current.raise_for_status()
+        if current.json().get("state") == "closed":
+            return False
+        await client.post(
+            f"{url}/comments", headers=_headers(token), json={"body": comment}
+        )
+        closed = await client.patch(
+            url,
+            headers=_headers(token),
+            json={"state": "closed", "state_reason": "completed"},
+        )
+        closed.raise_for_status()
+    return True
+
+
+async def _job_log(client: httpx.AsyncClient, token: str, repo: str, job_id: int) -> str:
+    """The end of what one job of a workflow printed."""
+    response = await client.get(
+        f"{GITHUB_API_BASE}/repos/{repo}/actions/jobs/{job_id}/logs",
+        headers=_headers(token),
+        # GitHub answers with a redirect to where the log is kept.
+        follow_redirects=True,
+    )
+    response.raise_for_status()
+    lines = []
+    for line in response.text.splitlines():
+        # Each line begins with the time, which only takes up room.
+        stamp, found, rest = line.partition("Z ")
+        lines.append(rest if found and len(stamp) < 32 else line)
+    return _ANSI.sub("", "\n".join(lines)).strip()[-_LOG_CHARS:]
+
+
+async def get_failures(token: str, repo: str, head_sha: str) -> str:
+    """What the failing checks of a commit say, the end of each: the reason is there."""
+    said: list[str] = []
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        response = await client.get(
+            f"{GITHUB_API_BASE}/repos/{repo}/commits/{head_sha}/check-runs",
+            headers=_headers(token),
+            params={"per_page": 100},
+        )
+        response.raise_for_status()
+        failed = [
+            run
+            for run in response.json().get("check_runs") or []
+            if run.get("conclusion") in ("failure", "timed_out", "action_required")
+        ]
+        for run in failed[:_FAILED_CHECKS]:
+            output = run.get("output") or {}
+            words = "\n".join(output[k] for k in ("title", "summary", "text") if output.get(k))
+            # GitHub's own runner keeps the output apart, under the same number.
+            if (run.get("app") or {}).get("slug") == "github-actions" and run.get("id"):
+                try:
+                    words += "\n" + await _job_log(client, token, repo, run["id"])
+                except Exception as exc:
+                    words += f"\n(its log could not be read: {exc})"
+            said.append(f"{run.get('name') or 'check'}:\n{words.strip()}")
+
+        response = await client.get(
+            f"{GITHUB_API_BASE}/repos/{repo}/commits/{head_sha}/status",
+            headers=_headers(token),
+        )
+        response.raise_for_status()
+        failing = [
+            s for s in response.json().get("statuses") or []
+            if s.get("state") in ("failure", "error")
+        ]
+        for status in failing[:_FAILED_CHECKS]:
+            said.append(
+                f"{status.get('context') or 'status'}: "
+                f"{status.get('description') or ''} {status.get('target_url') or ''}"
+            )
+    return "\n\n".join(said)

@@ -42,6 +42,7 @@ stop the account after it in the iteration order.
 
 from __future__ import annotations
 
+import json
 import logging
 
 from sqlalchemy import func
@@ -50,8 +51,8 @@ from sqlalchemy.orm import Session
 from app import models, schemas
 from app.core.database import SessionLocal
 from app.core.dependencies import get_integration_configs
-from app.services.authoring import authoring, authoring_flow
-from app.services.pipeline import task_board
+from app.services.authoring import agent_runtime, authoring, authoring_flow, hands
+from app.services.pipeline import task_board, task_progress
 from app.services.pipeline.agent_settings import resolve_settings
 
 logger = logging.getLogger(__name__)
@@ -104,6 +105,49 @@ def is_untouched(db: Session, *, owner_id: int, card: schemas.TaskCard) -> bool:
     return attempts == 0
 
 
+def held_by_parts(db: Session, *, owner_id: int, ticket_key: str) -> bool:
+    """
+    Whether the work item was split, and so is not written itself, or is a part
+    that still waits for another to be merged.
+    """
+    progress = task_progress.Progress.load(db, owner_id)
+    if any(task_progress.same(p.parent_key, ticket_key) for p in progress.parts):
+        return True
+    own = next(
+        (p for p in progress.parts if task_progress.same(p.ticket_key, ticket_key)), None
+    )
+    if own is None:
+        return False
+
+    before = set(json.loads(own.after_json or "[]"))
+    if not before:
+        return False
+
+    merged = {
+        key.strip().lower()
+        for row in db.query(models.PRReview).filter(
+            models.PRReview.owner_id == owner_id,
+            models.PRReview.state == schemas.ReviewState.merged.value,
+        )
+        for key in (row.ticket_keys or "").splitlines()
+    }
+
+    def done(position: int) -> bool:
+        first = next(
+            (
+                p for p in progress.parts
+                if p.parent_key == own.parent_key and p.position == position
+            ),
+            None,
+        )
+        key = ((first and first.ticket_key) or "").lower()
+        return bool(key) and (
+            key in merged or task_progress.is_finished(progress.statuses.get(key))
+        )
+
+    return not all(done(position) for position in before)
+
+
 def _candidates(
     db: Session, *, owner_id: int, board: schemas.TaskBoard
 ) -> list[schemas.TaskCard]:
@@ -135,6 +179,8 @@ async def sweep_user(db: Session, *, owner_id: int) -> str | None:
     clicked one cannot behave differently.
     """
     integration_configs = get_integration_configs(db, owner_id)
+    if hands.count(owner_id) >= agent_runtime.at_once():
+        return None
     board = await task_board.build(
         db, owner_id=owner_id, integration_configs=integration_configs
     )
@@ -145,6 +191,9 @@ async def sweep_user(db: Session, *, owner_id: int) -> str | None:
             # A Jira ticket with no branch and no pull request genuinely has no
             # repository. Skipped silently rather than reported: it is the
             # ordinary state of a ticket nobody has started, not a fault.
+            continue
+
+        if held_by_parts(db, owner_id=owner_id, ticket_key=card.key):
             continue
 
         registration = db.query(models.RepoWebhook).filter(
