@@ -1,5 +1,6 @@
 import {
   CalendarDays,
+  Inbox,
   LayoutGrid,
   MessagesSquare,
   type LucideIcon,
@@ -38,6 +39,12 @@ export const NAV_ITEMS: readonly NavItem[] = [
     label: "Work",
     icon: LayoutGrid,
     hint: "Everything assigned to you and how far it has got",
+  },
+  {
+    href: "/inbox",
+    label: "Inbox",
+    icon: Inbox,
+    hint: "What colleagues wrote to you in Slack",
   },
   {
     href: "/chatbot",

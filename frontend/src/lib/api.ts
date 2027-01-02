@@ -736,6 +736,10 @@ export interface RepoRegistration extends Partial<AuthoringSettings> {
   webhook_url?: string;
   /** Shown once at creation; never retrievable afterwards. */
   webhook_secret?: string;
+  devops_slack_channel?: string | null;
+  devops_contacts?: string[];
+  staging_environment?: string | null;
+  production_environment?: string | null;
 }
 
 export interface CapabilityStatus {
@@ -945,6 +949,9 @@ export type WorklistKind =
   | "qa_unanswered"
   | "approved_not_merged"
   | "delivery_failed"
+  | "deploy_stopped"
+  | "asked"
+  | "stuck"
   | "awaiting_review";
 
 export interface WorklistItem {
@@ -1032,6 +1039,10 @@ export interface RegisterRepoOptions {
   jiraDoneStatus?: string;
   closeIssuesOnMerge?: boolean;
   closeOnQaSignoff?: boolean;
+  devopsSlackChannel?: string;
+  devopsContacts?: string[];
+  stagingEnvironment?: string;
+  productionEnvironment?: string;
   reviewers?: string[];
   reviewerContacts?: string;
   reviewSlackChannel?: string;
@@ -1066,6 +1077,10 @@ export async function registerRepo(
       jira_done_status: options.jiraDoneStatus || "Done",
       close_issues_on_merge: options.closeIssuesOnMerge ?? true,
       close_on_qa_signoff: options.closeOnQaSignoff ?? false,
+      devops_slack_channel: options.devopsSlackChannel || null,
+      devops_contacts: options.devopsContacts ?? [],
+      staging_environment: options.stagingEnvironment || null,
+      production_environment: options.productionEnvironment || null,
       reviewers: options.reviewers ?? [],
       reviewer_contacts: options.reviewerContacts || null,
       review_slack_channel: options.reviewSlackChannel || null,
@@ -1261,6 +1276,21 @@ export interface PRAgentDefaults extends AuthoringSettings, AgentRuntimeSettings
   auto_start_on_assignment: boolean;
   auto_start_on_review: boolean;
   auto_start_on_qa: boolean;
+  /** Repair its own pull requests when checks fail or they conflict. */
+  auto_start_on_checks: boolean;
+  /** Look for the cause when a deployment of its work fails. */
+  auto_start_on_deploy: boolean;
+  split_without_asking: boolean;
+  /** How many work items the agent writes at a time, 1-8. */
+  authoring_at_once?: number | null;
+  /** Answer colleagues who ask in Slack about a work item. */
+  answer_questions: boolean;
+
+  /** Blank means the work is done once it is tested. */
+  devops_slack_channel?: string | null;
+  devops_contacts: string[];
+  staging_environment?: string | null;
+  production_environment?: string | null;
 
   /** Keep GitHub Projects cards in step with the pipeline, for every repo. */
   project_board_sync: boolean;
@@ -1360,8 +1390,11 @@ export type TaskStage =
   | "changes_requested"
   | "approved"
   | "merged"
+  | "staging"
   | "testing"
-  | "done";
+  | "done"
+  | "deploying"
+  | "live";
 
 export interface TaskStageStatus {
   stage: TaskStage;
@@ -1459,6 +1492,98 @@ export interface TaskCard {
   authoring_active: boolean;
   /** When that run started, so the row can count up while it works. */
   authoring_started_at?: string | null;
+
+  summary?: TaskSummary | null;
+  inquiry?: AgentInquiry | null;
+  parts?: TaskPartLine[];
+  part_of?: string | null;
+  release?: TaskRelease | null;
+}
+
+/** Where a work item stands. Worked out by the backend, never model-written. */
+export interface TaskSummary {
+  now: string;
+  waiting_for: string;
+  needs_you: boolean;
+  next: string;
+}
+
+/** One piece of a split the agent proposes. */
+export interface AgentPart {
+  repo: string;
+  title: string;
+  body: string;
+  /** Positions of the earlier parts that have to be merged first. */
+  after: number[];
+}
+
+/** What the agent wants to know, or how it wants to split the work. */
+export interface AgentInquiry {
+  id: number;
+  body: string;
+  parts: AgentPart[];
+  at: string;
+}
+
+export interface TaskPartLine {
+  task_key?: string | null;
+  repo: string;
+  title: string;
+  finished: boolean;
+}
+
+export interface TaskRelease {
+  step: string;
+  environment: string;
+  state: string;
+  verified: boolean;
+  asked: boolean;
+  who?: string | null;
+  detail?: string | null;
+  link?: string | null;
+  changed_at?: string | null;
+}
+
+export interface TaskMoment {
+  at: string;
+  title: string;
+  query?: string | null;
+  body?: string | null;
+  link?: string | null;
+  failed: boolean;
+  /** Set on the person's own notes, which can be removed. */
+  note_id?: number | null;
+}
+
+/** A work item Locus has seen, whether or not it is still on the board. */
+export interface PastTask {
+  key: string;
+  title: string;
+  url: string;
+  status?: string | null;
+  finished: boolean;
+  seen_at: string;
+}
+
+export interface InboxEntry {
+  id: number;
+  who: string;
+  place?: string | null;
+  private: boolean;
+  text: string;
+  link?: string | null;
+  /** waiting | answered | done */
+  state: string;
+  task_keys: string[];
+  told?: string | null;
+  at: string;
+}
+
+export interface Inbox {
+  entries: InboxEntry[];
+  /** False without the person's own Slack token. */
+  readable: boolean;
+  slack_connected: boolean;
 }
 
 /** The authoring mode a run on one work item would use, and where it came from. */
@@ -1580,6 +1705,13 @@ export interface TaskDetail {
   qa_recipients: string[];
   events: CommunicationEvent[];
 
+  /** Everything that happened, oldest first. */
+  history: TaskMoment[];
+  /** What could not be read about it, the last time. */
+  problem?: string | null;
+  /** The whole record, ready to be copied. */
+  markdown: string;
+
   /** The task's report document. Null when Google Docs is not connected. */
   doc_url?: string | null;
 }
@@ -1613,6 +1745,71 @@ export async function analyzeTask(taskKey: string): Promise<PRJob> {
     `/tasks/analyze?task_key=${encodeURIComponent(taskKey)}`,
     { method: "POST" }
   );
+}
+
+export async function getTaskHistory(query: string): Promise<PastTask[]> {
+  return apiRequest<PastTask[]>(
+    `/tasks/history?q=${encodeURIComponent(query)}`
+  );
+}
+
+export async function addTaskNote(taskKey: string, text: string): Promise<void> {
+  return apiRequest<void>("/tasks/notes", {
+    method: "POST",
+    body: JSON.stringify({ task_key: taskKey, text }),
+  });
+}
+
+export async function deleteTaskNote(noteId: number): Promise<void> {
+  return apiRequest<void>(`/tasks/notes/${noteId}`, { method: "DELETE" });
+}
+
+/** The conversation about this work item. */
+export async function openTaskChat(
+  taskKey: string
+): Promise<{ conversation_id: number }> {
+  return apiRequest<{ conversation_id: number }>("/tasks/chat", {
+    method: "POST",
+    body: JSON.stringify({ task_key: taskKey }),
+  });
+}
+
+export async function answerAgent(
+  taskKey: string,
+  answer: string
+): Promise<void> {
+  return apiRequest<void>("/tasks/answer", {
+    method: "POST",
+    body: JSON.stringify({ task_key: taskKey, answer }),
+  });
+}
+
+/** `agree: false` has the work written as one. */
+export async function decideSplit(
+  taskKey: string,
+  agree: boolean
+): Promise<void> {
+  return apiRequest<void>("/tasks/split", {
+    method: "POST",
+    body: JSON.stringify({ task_key: taskKey, agree }),
+  });
+}
+
+// ============== Inbox ==============
+
+export async function getInbox(): Promise<Inbox> {
+  return apiRequest<Inbox>("/inbox");
+}
+
+export async function syncInbox(): Promise<Inbox> {
+  return apiRequest<Inbox>("/inbox/sync", { method: "POST" });
+}
+
+export async function setInboxDone(id: number, done: boolean): Promise<void> {
+  return apiRequest<void>(`/inbox/${id}`, {
+    method: "POST",
+    body: JSON.stringify({ done }),
+  });
 }
 
 // ============== Adaptive Scheduler ==============

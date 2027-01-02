@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -15,11 +16,14 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { useAuth } from "@/features/auth/auth-context";
-import { timeAgo } from "@/lib/datetime";
+import { formatDate, timeAgo } from "@/lib/datetime";
 import {
   getPRAgentSummary,
   getTaskBoard,
+  getTaskDetail,
+  getTaskHistory,
   listPRJobs,
+  type PastTask,
   type PRAgentSummary,
   type PRJob,
   type TaskBoard,
@@ -162,6 +166,70 @@ export default function TasksView() {
     return () => clearInterval(interval);
   }, [refresh]);
 
+  // Open a task by key: from the board, or from the record if it left it.
+  const openTask = useCallback(
+    async (key: string) => {
+      const card = [
+        ...(board?.needs_you ?? []),
+        ...(board?.in_flight ?? []),
+        ...(board?.recently_done ?? []),
+      ].find((c) => c.key === key);
+      if (card) {
+        setSelected(card);
+        return;
+      }
+      try {
+        setSelected((await getTaskDetail(key)).card);
+      } catch (e) {
+        toast.error(
+          `Could not open ${key}`,
+          e instanceof Error ? e.message : undefined
+        );
+      }
+    },
+    [board, toast]
+  );
+
+  // "Open the task" from the chat and the inbox arrives as `?task=`.
+  const router = useRouter();
+  const asked = useSearchParams().get("task");
+  useEffect(() => {
+    if (!asked || loading) return;
+    openTask(asked);
+    router.replace("/tasks", { scroll: false });
+  }, [asked, loading, openTask, router]);
+
+  // Searching also finds work that is no longer on the board.
+  const [past, setPast] = useState<{
+    query: string;
+    tasks: PastTask[];
+    failed: boolean;
+  } | null>(null);
+  const search = query.trim();
+  useEffect(() => {
+    if (!search) return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      getTaskHistory(search)
+        .then((tasks) => {
+          if (!cancelled)
+            setPast({
+              query: search,
+              tasks: Array.isArray(tasks) ? tasks : [],
+              failed: false,
+            });
+        })
+        .catch(() => {
+          if (!cancelled)
+            setPast({ query: search, tasks: [], failed: true });
+        });
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [search]);
+
   // The open sheet reads from the board, so a poll landing mid-read has to
   // hand it the fresh copy of the same card rather than a stale snapshot.
   useEffect(() => {
@@ -213,6 +281,16 @@ export default function TasksView() {
         )
     );
   }, [board, filter, query]);
+
+  const found = past && past.query === search ? past : null;
+  const onBoard = new Set(
+    [
+      ...(board?.needs_you ?? []),
+      ...(board?.in_flight ?? []),
+      ...(board?.recently_done ?? []),
+    ].map((c) => c.key)
+  );
+  const earlier = (found?.tasks ?? []).filter((t) => !onBoard.has(t.key));
 
   if (loading && !board) {
     return (
@@ -318,7 +396,7 @@ export default function TasksView() {
       {/* ── The queue ──────────────────────────────────────────────────── */}
       <div className="mt-4">
         {visible.length === 0 ? (
-          <BoardEmpty filter={filter} query={query} counts={counts} onClear={() => { setQuery(""); setFilter("all"); }} />
+          earlier.length === 0 && <BoardEmpty filter={filter} query={query} counts={counts} onClear={() => { setQuery(""); setFilter("all"); }} />
         ) : (
           <div className="space-y-2.5">
             {visible.map((card) => (
@@ -329,6 +407,43 @@ export default function TasksView() {
               />
             ))}
           </div>
+        )}
+
+        {found?.failed && (
+          <p className="mt-3 text-sm text-muted">
+            Earlier tasks could not be searched.
+          </p>
+        )}
+        {earlier.length > 0 && (
+          <Section className="mt-6" title="Earlier">
+            <ul className="divide-y divide-line rounded-lg border border-line bg-surface">
+              {earlier.map((task) => (
+                <li key={task.key} className="flex items-center gap-3 px-4 py-3">
+                  <button
+                    type="button"
+                    onClick={() => openTask(task.key)}
+                    className="min-w-0 flex-1 text-left focus-visible:outline-2 focus-visible:outline-ring"
+                  >
+                    <span className="block truncate text-sm font-medium text-ink">
+                      {task.title}
+                    </span>
+                    <span className="block truncate text-xs text-muted">
+                      {task.key} ·{" "}
+                      {task.finished ? "Finished" : "No longer assigned to you"}{" "}
+                      · since {formatDate(task.seen_at)}
+                    </span>
+                  </button>
+                  {task.url && (
+                    <Button asChild variant="ghost" size="sm">
+                      <a href={task.url} target="_blank" rel="noreferrer">
+                        Open link
+                      </a>
+                    </Button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </Section>
         )}
       </div>
 
@@ -383,6 +498,7 @@ export default function TasksView() {
         open={!!selected}
         onClose={() => setSelected(null)}
         onChanged={() => refresh(true)}
+        onOpenTask={openTask}
       />
     </PageShell>
   );

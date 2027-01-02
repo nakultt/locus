@@ -115,6 +115,8 @@ interface AutomationState {
   setEmails: (v: string) => void;
   reviewers: string;
   setReviewers: (v: string) => void;
+  devops: string;
+  setDevops: (v: string) => void;
   contacts: string;
   setContacts: (v: string) => void;
   docs: string;
@@ -147,6 +149,7 @@ const snapshotOf = (d: PRAgentDefaults) => ({
   emails: d.qa_emails.join(", "),
   reviewers: (d.reviewers ?? []).join(", "),
   contacts: d.reviewer_contacts ?? "",
+  devops: (d.devops_contacts ?? []).join(", "),
   docs: (d.context_docs ?? []).join("\n"),
 });
 
@@ -159,6 +162,7 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
   const [reviewers, setReviewers] = useState("");
   const [contacts, setContacts] = useState("");
   const [docs, setDocs] = useState("");
+  const [devops, setDevops] = useState("");
   const [presets, setPresets] = useState<AuthoringPreset[]>([]);
   const [resolved, setResolved] = useState<AgentRuntimeResolved | null>(null);
   const [summary, setSummary] = useState<PRAgentSummary | null>(null);
@@ -174,6 +178,7 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
     setReviewers(snap.reviewers);
     setContacts(snap.contacts);
     setDocs(snap.docs);
+    setDevops(snap.devops);
   }, []);
 
   const refreshRepos = useCallback(async () => {
@@ -218,9 +223,10 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
       emails !== saved.emails ||
       reviewers !== saved.reviewers ||
       contacts !== saved.contacts ||
-      docs !== saved.docs
+      docs !== saved.docs ||
+      devops !== saved.devops
     );
-  }, [saved, values, emails, reviewers, contacts, docs]);
+  }, [saved, values, emails, reviewers, contacts, docs, devops]);
 
   const save = async () => {
     if (!values) return;
@@ -232,6 +238,7 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
         reviewers: parseList(reviewers).map((r) => r.replace(/^@/, "")),
         reviewer_contacts: contacts.trim() || null,
         context_docs: parseLines(docs),
+        devops_contacts: parseList(devops).map((n) => n.replace(/^@/, "")),
       });
       apply(next);
       getAgentRuntime().then(setResolved).catch(() => {});
@@ -262,6 +269,8 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
         setContacts,
         docs,
         setDocs,
+        devops,
+        setDevops,
         presets,
         resolved,
         summary,
@@ -567,6 +576,27 @@ export function AgentSettings() {
           label="When testers report it's broken"
           hint="Opens a new pull request with the tester's feedback. Off: the card shows a “Fix after testing” button instead."
         />
+        <CheckboxRow
+          id="auto-start-checks"
+          checked={values.auto_start_on_checks}
+          onCheckedChange={(v) => set("auto_start_on_checks", v)}
+          label="Its checks fail, or it conflicts"
+          hint="Up to three repairs to the same pull request. Then it is yours."
+        />
+        <CheckboxRow
+          id="auto-start-deploy"
+          checked={values.auto_start_on_deploy}
+          onCheckedChange={(v) => set("auto_start_on_deploy", v)}
+          label="A deployment fails"
+          hint="Reads the log and opens a pull request with the fix."
+        />
+        <CheckboxRow
+          id="split-without-asking"
+          checked={values.split_without_asking}
+          onCheckedChange={(v) => set("split_without_asking", v)}
+          label="Split large tasks without asking me"
+          hint="Opens an issue for each part. Off, it shows you the parts first."
+        />
       </Group>
 
       <Group
@@ -764,6 +794,15 @@ export function AgentSettings() {
           </p>
           <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <NumberField
+              id="rt-at-once"
+              label="Tasks at the same time"
+              min={1}
+              max={8}
+              placeholder={2}
+              value={values.authoring_at_once}
+              onChange={(v) => set("authoring_at_once", v)}
+            />
+            <NumberField
               id="rt-timeout"
               label="Time limit (seconds)"
               min={60}
@@ -880,6 +919,8 @@ export function PeopleSettings() {
     setReviewers,
     contacts,
     setContacts,
+    devops,
+    setDevops,
   } = useAutomation();
   if (gate || !values) return gate;
 
@@ -997,6 +1038,86 @@ export function PeopleSettings() {
             onChange={(e) => setEmails(e.target.value)}
           />
         </Field>
+      </Group>
+
+      <Group
+        title="DevOps team"
+        description="Asked to deploy once the testers pass a change. A task is then done when it is live."
+      >
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field
+            label="DevOps channel"
+            htmlFor="devops-channel"
+            hint="Blank if nothing is deployed."
+          >
+            <Input
+              id="devops-channel"
+              placeholder="#deploys"
+              value={values.devops_slack_channel ?? ""}
+              onChange={(e) =>
+                set("devops_slack_channel", e.target.value || null)
+              }
+            />
+          </Field>
+          <Field
+            label="Names"
+            htmlFor="devops-names"
+            hint="Separate with commas."
+          >
+            <Input
+              id="devops-names"
+              placeholder="asha, ravi"
+              value={devops}
+              onChange={(e) => setDevops(e.target.value)}
+            />
+          </Field>
+        </div>
+      </Group>
+
+      <Group
+        title="Environments"
+        description="The names under Deployments on GitHub."
+      >
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field
+            label="Staging environment"
+            htmlFor="staging-env"
+            hint="The testers are asked once it is there."
+          >
+            <Input
+              id="staging-env"
+              placeholder="None"
+              value={values.staging_environment ?? ""}
+              onChange={(e) =>
+                set("staging_environment", e.target.value || null)
+              }
+            />
+          </Field>
+          <Field
+            label="Production environment"
+            htmlFor="production-env"
+            hint="Locus checks that the change is live."
+          >
+            <Input
+              id="production-env"
+              placeholder="production"
+              value={values.production_environment ?? ""}
+              onChange={(e) =>
+                set("production_environment", e.target.value || null)
+              }
+            />
+          </Field>
+        </div>
+      </Group>
+
+      <Group title="Colleagues">
+        <CheckboxRow
+          id="answer-questions"
+          checked={values.answer_questions}
+          onCheckedChange={(v) => set("answer_questions", v)}
+          label="Answer questions about my tasks"
+          hint="When someone tags you or writes to you in Slack about a ticket. Your notes and private messages stay out."
+        />
       </Group>
     </div>
   );
@@ -1266,6 +1387,10 @@ function RegisterDialog({
   const toast = useToast();
   const [repo, setRepo] = useState("");
   const [channel, setChannel] = useState("");
+  const [devopsChannel, setDevopsChannel] = useState("");
+  const [devopsNames, setDevopsNames] = useState("");
+  const [staging, setStaging] = useState("");
+  const [production, setProduction] = useState("");
   const [busy, setBusy] = useState(false);
 
   const submit = async (e: React.FormEvent) => {
@@ -1273,16 +1398,24 @@ function RegisterDialog({
     if (!repo.trim()) return;
     setBusy(true);
     try {
-      // Only the two fields that are genuinely per-repo. Everything else
+      // Only the fields that are genuinely per-repo. Everything else
       // inherits from the defaults above — the old form asked for all twenty
       // again here, which implied they had to be re-entered per repository.
       const reg = await registerRepo({
         repo: repo.trim(),
         slackChannel: channel.trim() || undefined,
+        devopsSlackChannel: devopsChannel.trim() || undefined,
+        devopsContacts: parseList(devopsNames).map((n) => n.replace(/^@/, "")),
+        stagingEnvironment: staging.trim() || undefined,
+        productionEnvironment: production.trim() || undefined,
       });
       onDone(reg);
       setRepo("");
       setChannel("");
+      setDevopsChannel("");
+      setDevopsNames("");
+      setStaging("");
+      setProduction("");
     } catch (err) {
       toast.error(
         "Could not register",
@@ -1340,6 +1473,23 @@ function RegisterDialog({
             onChange={(e) => setChannel(e.target.value)}
           />
         </Field>
+        <details className="space-y-4">
+          <summary className="cursor-pointer text-sm font-medium text-ink">
+            Deployment (blank follows your settings)
+          </summary>
+          {(
+            [
+              ["repo-devops", "DevOps channel", devopsChannel, setDevopsChannel],
+              ["repo-names", "DevOps names", devopsNames, setDevopsNames],
+              ["repo-staging", "Staging environment", staging, setStaging],
+              ["repo-production", "Production environment", production, setProduction],
+            ] as const
+          ).map(([id, label, value, change]) => (
+            <Field key={id} label={label} htmlFor={id} className="mt-3">
+              <Input id={id} value={value} onChange={(e) => change(e.target.value)} />
+            </Field>
+          ))}
+        </details>
       </form>
     </Dialog>
   );
