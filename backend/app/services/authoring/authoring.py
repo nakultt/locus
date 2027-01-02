@@ -64,8 +64,18 @@ class AuthoringRequest(BaseModel):
     # QA's own words, on a post-rejection attempt.
     rejection: str | None = None
     attempt: int = 1
-    # initial | changes_requested | qa_rejected
+    # initial | changes_requested | qa_rejected | checks_failed | conflict |
+    # deploy_failed
     trigger: str = "initial"
+    # What a failing check or deployment printed.
+    failure: str | None = None
+    # What the agent asked about this work item before, and what it was told.
+    # Kept under `ticket_only`: a run that cannot see the answer asks again.
+    answers: list[tuple[str, str]] = Field(default_factory=list)
+    # It may ask before it writes.
+    may_ask: bool = False
+    # It may propose splitting the work over these repositories. Empty when not.
+    may_split: list[str] = Field(default_factory=list)
     # The resolved per-repo authoring settings this run should use, and the
     # report link to put in the pull request body.
     #
@@ -112,6 +122,13 @@ class AuthoringResult(BaseModel):
     # a human's commits on the branch, for instance. Distinct from a failure,
     # which merely consumes an attempt.
     hand_back_reason: str | None = None
+    # What the agent wrote instead of code. The parts are `notes.Part` fields.
+    questions: str | None = None
+    split: list[dict] | None = None
+
+    @property
+    def noted(self) -> bool:
+        return bool(self.questions or self.split)
 
 
 class AuthoringDriver(Protocol):
@@ -283,6 +300,7 @@ def record_attempt(
     row.source_path = result.source_path
     row.workspace_path = result.workspace_path
     row.opened = 1 if result.opened else 0
+    row.noted = 1 if result.noted else 0
     row.error = result.error
     row.files_changed = result.files_changed
     row.lines_changed = result.lines_changed
@@ -327,6 +345,23 @@ def hand_back(
     db.commit()
     db.refresh(row)
     return row
+
+
+# Triggers that mend a pull request the agent already opened. They have a limit
+# of their own and are not another try at the task.
+REPAIR_TRIGGERS = ("checks_failed", "conflict")
+
+
+def tries_spent(db: Session, owner_id: int, ticket_key: str) -> int:
+    """
+    Tries at the task itself. Asking a question, proposing a split and repairing
+    a pull request are not.
+    """
+    return sum(
+        1
+        for row in attempts_for(db, owner_id, ticket_key)
+        if not row.noted and row.trigger not in REPAIR_TRIGGERS
+    )
 
 
 # Per (owner, repo). The rubber-stamping mitigation.
@@ -500,6 +535,7 @@ def should_retry(
     repo: str | None = None,
     human_pushed: bool = False,
     continuing: bool = False,
+    repairing: bool = False,
 ) -> tuple[bool, str]:
     """
     Whether the driver should take another swing at this work item.
@@ -518,6 +554,9 @@ def should_retry(
     them for changes they cannot then receive is the one refusal that makes the
     mode worse than useless. So the cap gates opening, not writing.
 
+    `repairing` leaves the attempt bound out: mending failing checks or a
+    conflict is limited per pull request by the upkeep sweep instead.
+
     Nothing before this is dangerous; nothing before this is complete either.
     Shipping the driver without the bound means the first reviewer who requests
     changes twice gets an agent that reworks forever, and `round_number` -- the
@@ -535,9 +574,9 @@ def should_retry(
         # is the worst thing it can do quietly.
         return False, "A human has pushed to this branch"
 
-    attempts = len(attempts_for(db, owner_id, ticket_key))
+    attempts = tries_spent(db, owner_id, ticket_key)
     allowed = settings.autonomous_max_rounds + 1
-    if attempts >= allowed:
+    if not repairing and attempts >= allowed:
         return False, (
             f"Locus attempted this {attempts} time{'s' if attempts != 1 else ''} "
             f"and the bound is {allowed}"
