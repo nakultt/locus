@@ -12,7 +12,9 @@ Two tokens are used:
 """
 
 import logging
+from datetime import datetime, timedelta
 
+import httpx
 from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, Field
 from slack_sdk import WebClient
@@ -47,6 +49,121 @@ class ReadThreadInput(BaseModel):
 class SearchInput(BaseModel):
     query: str = Field(description="Search terms, e.g. a ticket key or topic")
     count: int = Field(default=10, description="Maximum matches to return (max 20)")
+
+
+# ============== Search for context ==============
+
+async def search_messages(
+    queries: list[str],
+    user_token: str,
+    *,
+    since: datetime | None = None,
+    limit: int = 10,
+) -> tuple[list[dict], list[str], str | None]:
+    """
+    Search history for what people said, for the record of a piece of work.
+
+    Returns the matches, the queries tried, and why it failed if any of it did.
+    A caller must not treat a failed search as having read anything.
+    """
+    matches: list[dict] = []
+    tried: list[str] = []
+    seen: set[str] = set()
+    failure: str | None = None
+
+    # Narrow server-side so the 5-result cap is spent on new messages rather
+    # than on history already in the cache. `after:` excludes the named day,
+    # so it is set one day before the cutoff; the precise filter is the `ts`
+    # comparison below.
+    after_operator = ""
+    if since is not None:
+        after_operator = f" after:{(since - timedelta(days=1)).strftime('%Y-%m-%d')}"
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        for query in queries:
+            # Queries are ordered precise -> broad. Once enough distinct
+            # threads are found, stop: later queries only add noise and burn
+            # rate limit (Slack search is Tier 2, ~20/min).
+            if len(matches) >= limit:
+                break
+
+            tried.append(query)
+
+            try:
+                response = await client.get(
+                    "https://slack.com/api/search.messages",
+                    headers={"Authorization": f"Bearer {user_token}"},
+                    params={
+                        "query": f"{query}{after_operator}",
+                        "count": 5,
+                        "sort": "timestamp",
+                    },
+                )
+                payload = response.json()
+
+                if not payload.get("ok"):
+                    failure = payload.get("error") or "unknown"
+                    if failure in ("missing_scope", "not_allowed_token_type"):
+                        logger.warning(
+                            "Slack search rejected (%s). The user token needs "
+                            "the search:read scope.", failure,
+                        )
+                        break
+                    continue
+
+                for match in (payload.get("messages") or {}).get("matches") or []:
+                    permalink = match.get("permalink", "")
+                    if not permalink or permalink in seen:
+                        continue
+
+                    try:
+                        posted = float(match.get("ts") or 0)
+                    except (TypeError, ValueError):
+                        posted = 0.0
+                    # `after:` only narrows to the day. Drop anything at or
+                    # before the exact watermark -- it is already cached, and
+                    # recording it again would duplicate the message. A match
+                    # with an unreadable ts is kept: a duplicate is recoverable
+                    # in a way a silently dropped message is not.
+                    if since is not None and posted and posted <= since.timestamp():
+                        continue
+
+                    # A bot posted it, so it is not team discussion.
+                    #
+                    # The search runs on the *user's* token and sees the whole
+                    # channel, Locus's own notifications included -- and those
+                    # name the repo and the ticket, so they match better than
+                    # the human conversation the search exists to find. Cached
+                    # as "prior discussion" they are handed to the authoring
+                    # model as background, and it answers them: the QA brief
+                    # Locus wrote for a different pull request reads exactly
+                    # like a task list. The same discriminator the QA loop
+                    # already uses to know a tester's reply from its own post.
+                    if match.get("bot_id"):
+                        continue
+
+                    # It also sees the person's private conversations, and what
+                    # it finds goes to reviewers, a shared document and the
+                    # coding agent's model. Those stay where they are.
+                    channel = match.get("channel") or {}
+                    if channel.get("is_im") or channel.get("is_mpim"):
+                        continue
+
+                    seen.add(permalink)
+                    matches.append({
+                        "channel": channel.get("name") or "unknown",
+                        "participant": match.get("username") or match.get("user"),
+                        "text": match.get("text") or "",
+                        "permalink": permalink,
+                        "query": query,
+                        "at": posted,
+                    })
+            except Exception as e:
+                failure = str(e) or type(e).__name__
+                logger.debug("Slack query %r failed: %s", query, e)
+                continue
+
+    return matches, tried, failure
 
 
 # ============== Helpers ==============

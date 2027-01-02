@@ -60,9 +60,11 @@ def record(
     permalink: str | None = None,
     outcome: str | None = None,
     succeeded: bool = True,
+    at: datetime | None = None,
 ) -> None:
     """
-    Append one communication event.
+    Append one communication event. `at` is when it was said, where that is not
+    now: "newest" has to mean newest said rather than newest found.
 
     Commits immediately: these are a record of things that already happened
     outside Locus, so they must survive a later failure in the same job. A
@@ -86,6 +88,8 @@ def record(
             outcome=outcome,
             succeeded=1 if succeeded else 0,
             owner_id=owner_id,
+            # Left out entirely so the database default applies.
+            **({"created_at": at.astimezone(UTC)} if at else {}),
         ))
         db.commit()
     except Exception as e:
@@ -106,13 +110,16 @@ def record_search_matches(
     queries: list[str],
     matches: list[dict],
     ticket_key: str | None = None,
+    error: str | None = None,
+    at: datetime | None = None,
 ) -> None:
     """
     Record a Slack search: the queries tried, and every message they returned.
 
     The queries are logged even when nothing matched. A search that finds no
     prior discussion looks identical to a search that was never run, and only
-    the query makes the difference visible.
+    the query makes the difference visible. One that failed is recorded as
+    failed, so that it does not move the watermark past what it never read.
     """
     for query in queries:
         record(
@@ -121,7 +128,11 @@ def record_search_matches(
             ticket_key=ticket_key,
             query=query,
             body=None,
-            outcome=f"{len(matches)} match(es)" if matches else "no matches",
+            outcome=error or (
+                f"{len(matches)} match(es)" if matches else "no matches"
+            ),
+            succeeded=not error,
+            at=at,
         )
 
     for match in matches:
@@ -134,6 +145,7 @@ def record_search_matches(
             body=match.get("text"),
             permalink=match.get("permalink"),
             query=match.get("query"),
+            at=datetime.fromtimestamp(match["at"], UTC) if match.get("at") else None,
         )
 
 
@@ -186,7 +198,11 @@ def cached_search(
     relevant now. `searched_at` is the watermark: the caller searches Slack for
     messages newer than it and merges, so nothing said since the last run is
     missed. `None` means this work item was never searched, and the caller
-    should run a full search.
+    should run a full search. The matches are returned either way.
+
+    A search made before there was a pull request (number 0) did not ask about
+    this one, so it is no watermark for it, and a failed search is none for
+    anything.
 
     Scoped to the ticket when there is one, so the second pull request on a
     work item inherits the first one's discussion instead of searching again.
@@ -208,17 +224,18 @@ def cached_search(
     if not events:
         return None, []
 
-    searched = [e for e in events if e.direction == "searched"]
+    searched = [
+        e for e in events
+        if e.direction == "searched" and e.succeeded
+        and (e.pr_number > 0 or pr_number == 0)
+    ]
     newest = max(
         (e.created_at for e in searched if e.created_at is not None),
         default=None,
     )
-    if newest is None:
-        # Messages with no search behind them cannot produce a watermark; an
-        # incremental search from an unknown point would silently skip
-        # whatever fell between. Fall back to a full search.
-        return None, []
-    if newest.tzinfo is None:
+    # Messages with no search behind them produce no watermark; an incremental
+    # search from an unknown point would silently skip whatever fell between.
+    if newest is not None and newest.tzinfo is None:
         newest = newest.replace(tzinfo=UTC)
 
     # Deduplicated by permalink. The cache accumulates over rounds and the

@@ -12,7 +12,7 @@ produce a PR comment carrying the Jira context and the security findings.
 """
 
 import logging
-from datetime import datetime, timedelta
+from datetime import UTC, datetime
 
 import httpx
 
@@ -35,7 +35,7 @@ from app.schemas import (
     ToolInvocation,
 )
 from app.services import integration_health
-from app.services.integrations import github_pr, google_auth, google_docs_context
+from app.services.integrations import github_pr, google_auth, google_docs_context, slack
 from app.services.pipeline import (
     assigned,
     comms_log,
@@ -45,6 +45,7 @@ from app.services.pipeline import (
     report_sync,
     search_terms,
     suppression,
+    task_record,
     work_item,
 )
 from app.services.pipeline.pass_errors import (
@@ -254,6 +255,7 @@ async def search_slack_threads(
     matches: list[dict] | None = None,
     queries_tried: list[str] | None = None,
     since: datetime | None = None,
+    failures: list[str] | None = None,
 ) -> list[RelatedSlackThread]:
     """
     Find Slack discussion about this work.
@@ -290,120 +292,31 @@ async def search_slack_threads(
         issue_numbers=issue_numbers,
     )
 
-    threads: list[RelatedSlackThread] = []
-    seen_permalinks: set[str] = set()
+    found, tried, error = await slack.search_messages(
+        queries, user_token, since=since, limit=MAX_SLACK_THREADS
+    )
     # Everything the search actually saw, handed back through `matches` so the
     # caller can record it. A query that returned nothing is indistinguishable
     # from one that never ran unless the query itself is kept.
     if matches is not None:
-        matches.clear()
-    tried: list[str] = []
-
-    # Narrow server-side so the 5-result cap is spent on new messages rather
-    # than on history already in the cache. `after:` excludes the named day,
-    # so it is set one day before the cutoff; the precise filter is the `ts`
-    # comparison below.
-    after_operator = ""
-    if since is not None:
-        after_operator = f" after:{(since - timedelta(days=1)).strftime('%Y-%m-%d')}"
-
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        for query in queries:
-            # Queries are ordered precise -> broad. Once enough distinct
-            # threads are found, stop: later queries only add noise and burn
-            # rate limit (Slack search is Tier 2, ~20/min).
-            if len(threads) >= MAX_SLACK_THREADS:
-                break
-
-            tried.append(query)
-
-            try:
-                response = await client.get(
-                    "https://slack.com/api/search.messages",
-                    headers={"Authorization": f"Bearer {user_token}"},
-                    params={
-                        "query": f"{query}{after_operator}",
-                        "count": 5,
-                        "sort": "timestamp",
-                    },
-                )
-                payload = response.json()
-
-                if not payload.get("ok"):
-                    error = payload.get("error", "unknown")
-                    if error in ("missing_scope", "not_allowed_token_type"):
-                        logger.warning(
-                            "Slack search rejected (%s). The user token needs "
-                            "the search:read scope.", error,
-                        )
-                        break
-                    continue
-
-                for match in payload.get("messages", {}).get("matches", []):
-                    permalink = match.get("permalink", "")
-                    if not permalink or permalink in seen_permalinks:
-                        continue
-
-                    # `after:` only narrows to the day. Drop anything at or
-                    # before the exact watermark -- it is already cached, and
-                    # recording it again would duplicate the message. A match
-                    # with an unreadable ts is kept: a duplicate is recoverable
-                    # in a way a silently dropped message is not.
-                    if since is not None:
-                        try:
-                            posted = float(match.get("ts") or 0)
-                        except (TypeError, ValueError):
-                            posted = 0.0
-                        if posted and posted <= since.timestamp():
-                            continue
-
-                    # A bot posted it, so it is not team discussion.
-                    #
-                    # The search runs on the *user's* token and sees the whole
-                    # channel, Locus's own notifications included -- and those
-                    # name the repo and the ticket, so they match better than
-                    # the human conversation the search exists to find. Cached
-                    # as "prior discussion" they are handed to the authoring
-                    # model as background, and it answers them: the QA brief
-                    # Locus wrote for a different pull request reads exactly
-                    # like a task list. The same discriminator the QA loop
-                    # already uses to know a tester's reply from its own post.
-                    if match.get("bot_id"):
-                        continue
-
-                    seen_permalinks.add(permalink)
-
-                    channel_name = match.get("channel", {}).get("name", "unknown")
-                    author = match.get("username") or match.get("user")
-                    full_text = match.get("text", "") or ""
-
-                    threads.append(RelatedSlackThread(
-                        channel=channel_name,
-                        permalink=permalink,
-                        message_count=1,
-                        # The card summary stays short; the full text goes to
-                        # the communication log, where it is read deliberately.
-                        summary=full_text[:280],
-                        participants=[author] if author else [],
-                    ))
-
-                    if matches is not None:
-                        matches.append({
-                            "channel": channel_name,
-                            "participant": author,
-                            "text": full_text,
-                            "permalink": permalink,
-                            "query": query,
-                        })
-            except Exception as e:
-                logger.debug("Slack query %r failed: %s", query, e)
-                continue
-
+        matches[:] = found
     if queries_tried is not None:
-        queries_tried.clear()
-        queries_tried.extend(tried)
+        queries_tried[:] = tried
+    if failures is not None and error:
+        failures.append(error)
 
-    return threads[:MAX_SLACK_THREADS]
+    return [
+        RelatedSlackThread(
+            channel=m["channel"],
+            permalink=m["permalink"],
+            message_count=1,
+            # The card summary stays short; the full text goes to the
+            # communication log, where it is read deliberately.
+            summary=m["text"][:280],
+            participants=[m["participant"]] if m["participant"] else [],
+        )
+        for m in found
+    ][:MAX_SLACK_THREADS]
 
 
 async def _write_doc_body(
@@ -1232,6 +1145,15 @@ def render_slack_summary(result: PRAnalysisResult) -> str:
 
 # ============== Pipeline ==============
 
+def _item_key(db, owner_id: int, context: PRContext) -> str | None:
+    """The work item what this run finds is kept under. Never guessed."""
+    keys = work_item_keys(context, context.repo)
+    return keys[0] if keys else work_item.resolve_key(
+        db, owner_id=owner_id, repo=context.repo, pr_number=context.pr_number,
+        title=context.title, branch=context.branch,
+    )
+
+
 async def analyze_pull_request(
     repo: str,
     pr_number: int,
@@ -1322,7 +1244,7 @@ async def analyze_pull_request(
             github_token, repo, pr.get("body"), {i["number"] for i in linked}
         )
         context.linked_issues = [LinkedIssue(**i) for i in linked + mentioned]
-        if comms is not None:
+        if comms is not None and (db is None or owner_id is None):
             # Handed to the caller to log. An issue body is context a human
             # wrote about this work, exactly like a Slack thread, and belongs
             # on the same timeline rather than only in the run detail.
@@ -1387,6 +1309,14 @@ async def analyze_pull_request(
         _stage(stages, "jira", "Read Jira tickets", "read", StageState.skipped,
                "Jira not connected")
 
+    # The requirement as filed, kept under the work item.
+    if db is not None and owner_id is not None and context.linked_issues:
+        comms_log.record_issues(
+            db, owner_id=owner_id, repo=repo, pr_number=pr_number,
+            issues=[i.model_dump() for i in context.linked_issues],
+            ticket_key=_item_key(db, owner_id, context),
+        )
+
     # 5. Slack context
     if "slack" in integration_configs:
         try:
@@ -1412,6 +1342,8 @@ async def analyze_pull_request(
 
             slack_matches: list[dict] = []
             slack_queries: list[str] = []
+            slack_failures: list[str] = []
+            searched_from = datetime.now(UTC)
             new_threads = await search_slack_threads(
                 ticket_keys,
                 repo,
@@ -1423,8 +1355,19 @@ async def analyze_pull_request(
                 matches=slack_matches,
                 queries_tried=slack_queries,
                 since=slack_searched_at,
+                failures=slack_failures,
             )
-            if comms is not None:
+            if db is not None and owner_id is not None:
+                # Recorded now rather than by the caller afterwards: the brief
+                # below is built from the log, and what this run found has to
+                # be in it.
+                comms_log.record_search_matches(
+                    db, owner_id=owner_id, repo=repo, pr_number=pr_number,
+                    queries=slack_queries, matches=slack_matches,
+                    ticket_key=_item_key(db, owner_id, context),
+                    error=next(iter(slack_failures), None), at=searched_from,
+                )
+            elif comms is not None:
                 # Only the new messages are handed back to be recorded. The
                 # cached ones are already rows in the log; re-recording them
                 # would duplicate the timeline on every round.
@@ -1455,8 +1398,11 @@ async def analyze_pull_request(
                 # found nothing new should say so rather than report the
                 # cache's count as its own result.
                 result_count=len(new_threads),
-                succeeded=has_user_token,
-                detail=None if has_user_token else "No user token (xoxp-); search skipped",
+                succeeded=has_user_token and not slack_failures,
+                detail=(
+                    "No user token (xoxp-); search skipped" if not has_user_token
+                    else next(iter(slack_failures), None)
+                ),
                 matches=[
                     f"#{t.channel}: {(t.summary or '').replace(chr(10), ' ')[:120]}"
                     for t in new_threads
@@ -1488,10 +1434,14 @@ async def analyze_pull_request(
             else:
                 detail = f"{len(new_threads)} thread(s)"
 
+            state = StageState.done if has_token else StageState.skipped
+            # A failed search is not one that found nothing.
+            if slack_failures:
+                errors.append(f"Slack search failed: {slack_failures[0]}")
+                state, detail = StageState.failed, slack_failures[0]
             _stage(
                 stages, "slack_search", "Search Slack history", "read",
-                StageState.done if has_token else StageState.skipped,
-                detail,
+                state, detail,
             )
     else:
         _stage(stages, "slack_search", "Search Slack history", "read",
@@ -1600,6 +1550,17 @@ async def analyze_pull_request(
     # for reads as approval. The discussion is passed in so a stated
     # requirement can be checked against the diff.
     review_findings: list[ReviewFinding] = []
+    # Read after the search, so what was said a minute ago is part of what the
+    # change is held to.
+    record = ""
+    if db is not None and owner_id is not None:
+        try:
+            record = task_record.brief(
+                db, owner_id=owner_id, repo=repo, pr_number=pr_number,
+                ticket_key=_item_key(db, owner_id, context),
+            )
+        except Exception as e:
+            errors.append(f"Could not read the record of this work: {e}")
     if enable_llm_review and diff:
         try:
             # The accumulated brief when the caller could build one -- it
@@ -1610,7 +1571,8 @@ async def analyze_pull_request(
             review_findings, review_error = await run_code_review(
                 diff_text=diff,
                 requirement_context=(
-                    accumulated_context or _render_requirement_context(context)
+                    record or accumulated_context
+                    or _render_requirement_context(context)
                 ),
                 document_context=document_context,
             )
