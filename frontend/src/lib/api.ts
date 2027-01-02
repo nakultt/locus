@@ -56,6 +56,7 @@ export interface Conversation {
   id: number;
   title: string;
   owner_id: number;
+  task_key?: string | null;
   created_at: string;
   updated_at?: string;
 }
@@ -895,7 +896,7 @@ export async function listReviews(includeMerged = false): Promise<PRReviewList> 
 }
 
 /** Which loop a message belongs to. "context" is the pre-review gathering pass. */
-export type CommLoop = "review" | "qa" | "context";
+export type CommLoop = "review" | "qa" | "context" | "deploy" | "asked";
 export type CommDirection = "searched" | "sent" | "received";
 export type CommChannel = "slack" | "email" | "github";
 

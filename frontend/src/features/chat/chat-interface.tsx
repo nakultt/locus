@@ -378,10 +378,10 @@ export function ChatInterface({
     initialConversationId
   );
 
-  // The task belongs to the conversation it was opened with, not to another
-  // one picked from the rail afterwards.
+  // The address names the task until the conversations have loaded.
   const taskKey =
-    conversationId === initialConversationId ? askedTaskKey : undefined;
+    conversations.find((c) => c.id === conversationId)?.task_key ??
+    (conversationId === initialConversationId ? askedTaskKey : undefined);
   const toast = useToast();
 
   // The agent reads it the next time it works on the task.

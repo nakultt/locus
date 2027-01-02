@@ -35,6 +35,11 @@ class NotConnected(RuntimeError):
     """There is no GitHub token to open issues with."""
 
 
+def _plain(text: str) -> str:
+    """A model's or a stranger's words for Slack, where <!channel> would page everyone."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def issue_of(ticket_key: str) -> tuple[str, int] | None:
     """The repository and number behind a GitHub issue key. A tracker key has neither."""
     match = _ISSUE_KEY.match(ticket_key or "")
@@ -191,7 +196,7 @@ async def _ask_people(
 
     about = f"<{url}|{ticket_key}>" if url else ticket_key
     message = (
-        f":speech_balloon: *A question about* {about} {title}\n{text}\n\n"
+        f":speech_balloon: *A question about* {about} {_plain(title)}\n{_plain(text)}\n\n"
         "_Reply in this thread, and the coding agent goes on._"
     )
     posted = await post_message(integration_configs["slack"], channel, message)

@@ -120,10 +120,16 @@ async def get_task_board(
     return board
 
 
-def _find_card(board: schemas.TaskBoard, task_key: str) -> schemas.TaskCard | None:
+def _find_card(
+    board: schemas.TaskBoard, task_key: str, *, finished: bool = False
+) -> schemas.TaskCard | None:
+    """`finished` also looks among finished work: to be read, never acted on."""
     return next(
         (
-            card for card in (board.needs_you + board.in_flight)
+            card for card in (
+                *board.needs_you, *board.in_flight,
+                *(board.recently_done if finished else ()),
+            )
             if card.key == task_key
         ),
         None,
@@ -152,10 +158,11 @@ async def get_task_detail(
     """
     integration_configs = get_integration_configs(db, current_user.id)
     board = await task_board.build(
-        db, owner_id=current_user.id, integration_configs=integration_configs
+        db, owner_id=current_user.id, integration_configs=integration_configs,
+        also=task_key,
     )
 
-    card = _find_card(board, task_key)
+    card = _find_card(board, task_key, finished=True)
     if card is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Task not found"

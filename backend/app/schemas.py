@@ -244,6 +244,8 @@ class ConversationResponse(BaseModel):
     id: int
     title: str
     owner_id: int
+    # Set when the conversation is about one work item.
+    task_key: str | None = None
     created_at: datetime
     updated_at: datetime | None = None
 
@@ -718,7 +720,7 @@ class CommunicationEvent(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
-    loop: str = Field(..., description='"review", "qa", or "context"')
+    loop: str = Field(..., description='"review", "qa", "context", "deploy" or "asked"')
     direction: str = Field(..., description='"searched", "sent", or "received"')
     channel: str = Field(..., description='"slack", "email", or "github"')
     participant: str | None = None

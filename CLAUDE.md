@@ -191,10 +191,11 @@ was removed in 1.0. Task events are emitted from the graph stream, and a tool th
 becomes a failed task rather than an aborted run, so a request touching five integrations
 keeps the four that succeeded. `tests/test_agent_migration.py` pins this message contract.
 
-**Five background loops** start in `app/main.py`'s lifespan: `worker_loop` (PR analysis jobs),
+**Ten background loops** start in `app/main.py`'s lifespan: `worker_loop` (PR analysis jobs),
 `qa_email_loop` (Gmail polling for QA replies), `merge_gate_loop` (re-evaluating held merges),
 `calendar_agent_loop` (sweeping enabled calendars for conflicts) and `assignment_loop` (starting
-the authoring agent on newly assigned work items, for accounts that turned that on). Jobs are persisted rather than
+the authoring agent on newly assigned work items, for accounts that turned that on).
+The other five are under "From assignment to production". Jobs are persisted rather than
 held in `BackgroundTasks`, which would lose queued work on restart. Each sweep takes a Postgres
 advisory lock (`app/core/locks.py`), because a sweep matches rows rather than claiming them and
 every one of these loops ends in a message to a person.
@@ -639,7 +640,7 @@ assigned", which is the one wrong answer. A source that did not answer is report
 to get backwards — the Jira API token is in `api_key` while `url` and `email` are under
 `credentials`.
 
-**The board offers exactly two writes, and the second is deliberate.** `POST /tasks/analyze`
+**The board starts only two kinds of run, and the second is deliberate.** `POST /tasks/analyze`
 re-runs the analysis and `POST /tasks/author` hands one work item to the authoring driver. The rule
 this amends said there was exactly one, and it exists so a dashboard refresh cannot notify a team
 twice — one deliberate click that opens one pull request satisfies that reasoning rather than
@@ -1364,6 +1365,48 @@ explicit.
 `.gitattributes` declares `*.svg text`, so SVGs must be committed with LF. A CRLF-stored blob
 gets rewritten on every checkout and shows as modified in a fresh clone.
 
+### From assignment to production
+
+Ported from the desktop app. Each has a reason a later change could undo without noticing.
+`gather_loop`, `release_loop`, `upkeep_loop`, `errand_loop` and `inbox_loop` drive them.
+
+**A work item has one record, and `task_record.brief` is the only reader of it.** `TrackedTask` and
+`TaskEvent` start when the item is assigned, before there is a pull request; what was gathered then
+is stored in `communication_events` with `pr_number` 0, so anything listing pull requests must leave
+0 out. The reviewer, the coding agent, the chat and a colleague all get the same record with
+different things left out (`Reader`). Three rules: a comment reaches a model only from an OWNER,
+MEMBER or COLLABORATOR, because the agent has a shell and anyone can comment on a public issue; a
+direct message found by a Slack search is never recorded, because the record ends up in a shared
+document; and a service that did not answer never marks an item as unassigned.
+
+**The summary is worked out, never written by a model.** `task_summary` says what is going on, whose
+move it is and what comes next. `for_others` is the version for a colleague and says nothing about
+the agent or the setup.
+
+**Merged, tested and live are three different claims.** With `staging_environment` set, the testers
+are asked when staging has the change and not at the merge. After their sign-off a `Release` waits
+for production, `releases.py` asks the DevOps team, and GitHub's deployments are checked. What a
+person said and what GitHub shows are kept apart (`verified`), and "rolled back" is only ever said
+of something GitHub had shown to be live. Locus starts no deployment.
+
+**Asking, splitting and repairing are not tries.** `authoring.tries_spent` is the count the bound
+uses. A question or a split counts only from a run that changed nothing, the note files are never
+committed, and a part may only go to a repository the account registered. Failing checks and
+conflicts are repaired at most three times per pull request, once per commit.
+
+**One run at a time on a work item, several per account.** `hands` holds an item for the length of a
+run. A review or rejection waits for it; a click is told it is busy. Anything that wants the agent
+leaves an `AgentErrand`, which a conditional UPDATE claims.
+
+**What a colleague is told in Slack is what GitHub would tell them.** No notes, no found discussion,
+no agent output, and no promises. Which item is meant is decided without a model, the facts are sent
+even when the model fails, and every message is answered once (a unique row is the claim).
+`answer_questions` and `split_without_asking` are off by default, like assignment: unlike the
+desktop app, this has other people's accounts in it and no watch mode.
+
+**An inbox that could not be read is never shown as empty.** Without a user token it says which token
+is missing, and a failed look leaves the mark where it was.
+
 ## Known gaps
 
 - The scheduler reads only the primary calendar; conflicts on secondary or shared calendars
@@ -1378,6 +1421,10 @@ gets rewritten on every checkout and shows as modified in a fresh clone.
   by reading the diff. On the second run the model even identified the offending pattern and
   filed it as a `p3` quality nit, missing that it disabled a safety check. Findings deliberately
   do not block the merge gate at any priority, which is what keeps this survivable.
+- Staging, the DevOps thread, agent questions, splits, repairs and the Slack inbox are tested only
+  against faked responses. None has run against live GitHub or Slack from this app.
+- Staging and production names can be set per repository only when it is added. For one that exists,
+  the account-wide value applies: registering again would replace its webhook secret.
 - Jira and Linear have not been exercised live. Both end-to-end runs used GitHub issues as the
   work item, so `assigned.py`'s Jira half and every tracker transition remain unproven.
 - The QA sign-off has been proven over Gmail and over Slack, but Slack only with a human typing

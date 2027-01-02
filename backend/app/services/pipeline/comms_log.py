@@ -420,6 +420,8 @@ def timeline(
                 models.CommunicationEvent.channel == "slack",
                 models.CommunicationEvent.direction == "received",
                 models.CommunicationEvent.body.isnot(None),
+                # A colleague's question is about the work, not part of it.
+                models.CommunicationEvent.loop != "asked",
             )
             .all()
         )

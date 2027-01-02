@@ -416,6 +416,8 @@ export function TaskSheet({
                       { value: "review", label: "Review" },
                       { value: "qa", label: "Testing" },
                       { value: "context", label: "Context" },
+                      { value: "deploy", label: "Deployment" },
+                      { value: "asked", label: "Questions" },
                     ]}
                   />
                 </div>

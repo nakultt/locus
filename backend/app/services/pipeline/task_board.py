@@ -504,9 +504,13 @@ async def build(
     *,
     owner_id: int,
     integration_configs: dict[str, dict],
+    also: str | None = None,
 ) -> schemas.TaskBoard:
     """
     Assemble the board for one user.
+
+    `also` names one remembered work item to include when nothing lists it any
+    more, so that old work opens through the same path as live work.
 
     Ordering is settled here rather than in the client, for the same reason
     the worklist settles its own: the API and the UI must not be able to
@@ -541,6 +545,16 @@ async def build(
         *done_items,
         *_items_on_their_way(db, owner_id, progress, {*done_keys, *(i.key for i in items)}),
     ]
+    remembered = None
+    if also:
+        listed = {i.key for i in (*items, *done_items)}
+        remembered = _remembered(db, owner_id, also, listed)
+    if remembered is not None:
+        # Open and no longer assigned is not finished.
+        if task_progress.is_finished(remembered.status):
+            done_items = [*done_items, remembered]
+        else:
+            items = [*items, remembered]
     done_keys = {item.key for item in done_items}
 
     # Built through the same path, so a finished card carries the same stages,
@@ -1021,6 +1035,20 @@ def _items_on_their_way(
         .all()
     )
     return [tracked_item(row) for row in rows]
+
+
+def _remembered(
+    db: Session, owner_id: int, key: str, listed: set[str]
+) -> schemas.AssignedItem | None:
+    row = (
+        db.query(models.TrackedTask)
+        .filter(
+            models.TrackedTask.owner_id == owner_id,
+            func.lower(models.TrackedTask.ticket_key) == key.lower(),
+        )
+        .first()
+    )
+    return None if row is None or row.ticket_key in listed else tracked_item(row)
 
 
 def tracked_item(row: models.TrackedTask) -> schemas.AssignedItem:

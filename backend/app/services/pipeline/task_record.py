@@ -539,7 +539,7 @@ async def gather(
             await step(db, task, integration_configs)
         except Exception as e:
             db.rollback()
-            problems.append(f"{what}: {e or type(e).__name__}")
+            problems.append(f"{what}: {str(e) or type(e).__name__}")
     task_gathered(db, task, version, "; ".join(problems) or None)
 
 

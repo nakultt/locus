@@ -64,6 +64,8 @@ export const LOOP: Record<CommLoop, { label: string; tone: Tone }> = {
   context: { label: "Context", tone: "neutral" },
   review: { label: "Review", tone: "info" },
   qa: { label: "Testing", tone: "success" },
+  deploy: { label: "Deployment", tone: "info" },
+  asked: { label: "Questions", tone: "neutral" },
 };
 
 export const KIND: Record<WorklistKind, { label: string; tone: Tone }> = {
