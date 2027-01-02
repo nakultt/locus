@@ -34,6 +34,7 @@ from app.services.pipeline import (
     context_brief,
     finding_diff,
     presets,
+    releases,
     report_sync,
     review_flow,
     suppression,
@@ -42,8 +43,8 @@ from app.services.pipeline import (
 )
 from app.services.pipeline.agent_settings import resolve_settings
 from app.services.pipeline.capabilities import build_readiness
-from app.services.pipeline.merge_actions import run_merge_actions
-from app.services.pipeline.pr_agent import analyze_pull_request
+from app.services.pipeline.merge_actions import record_testers, run_merge_actions
+from app.services.pipeline.pr_agent import analyze_pull_request, work_item_keys
 from app.services.pipeline.security_scan import gitleaks_available, semgrep_available
 
 logger = logging.getLogger(__name__)
@@ -2051,13 +2052,17 @@ async def run_pr_job(job_id: int) -> None:
                 db, owner_id=job.owner_id, repo=job.repo, pr_number=job.pr_number
             )
 
+            # The testers come first, and before them the place where they test.
+            staging = settings.staging_environment
+            has_testers = bool(settings.slack_channel or settings.qa_emails)
+
             result.merge_actions = await run_merge_actions(
                 result,
                 integration_configs,
                 jira_done_status=settings.jira_done_status,
-                qa_recipients=settings.qa_emails,
+                qa_recipients=None if staging else settings.qa_emails,
                 close_issues=settings.close_issues_on_merge,
-                qa_slack_channel=settings.slack_channel,
+                qa_slack_channel=None if staging else settings.slack_channel,
                 review_asks=review_asks,
                 close_on_qa_signoff=settings.close_on_qa_signoff,
                 project_board_sync=settings.project_board_sync,
@@ -2110,76 +2115,46 @@ async def run_pr_job(job_id: int) -> None:
                 ),
                 detail=(
                     "; ".join(qa_delivered)
-                    or "no QA channel or recipients configured"
+                    or (
+                        "asked once staging has the change"
+                        if staging and has_testers
+                        else "no QA channel or recipients configured"
+                    )
                 ),
             ))
 
-            # What the test team was actually told, in both channels.
-            merge_out = result.merge_actions
-            if merge_out.qa_slack_text:
-                comms_log.record(
-                    db, owner_id=job.owner_id, repo=job.repo,
-                    pr_number=job.pr_number,
-                    loop="qa", direction="sent", channel="slack",
-                    target=settings.slack_channel,
-                    body=merge_out.qa_slack_text,
-                    outcome="ready_to_test",
-                    succeeded=bool(merge_out.qa_thread_ts),
+            # With staging there is nothing to test yet: both follow once
+            # staging has the change.
+            if not staging:
+                record_testers(
+                    db, job.owner_id, result, settings, result.merge_actions
                 )
-            if merge_out.qa_email_body:
-                comms_log.record(
-                    db, owner_id=job.owner_id, repo=job.repo,
-                    pr_number=job.pr_number,
-                    loop="qa", direction="sent", channel="email",
-                    target=", ".join(merge_out.qa_email_to),
-                    participant=", ".join(merge_out.qa_email_to),
-                    subject=merge_out.qa_email_subject,
-                    body=merge_out.qa_email_body,
-                    outcome="ready_to_test",
-                    # This row's own evidence, not `qa_notified` -- that flag
-                    # is shared with the Slack post, so a successful thread
-                    # made a rejected email read as delivered. The message id
-                    # exists only when Gmail accepted the send, exactly as
-                    # `qa_thread_ts` is the Slack post's own proof.
-                    succeeded=bool(merge_out.qa_email_message_id),
-                )
-
-            # Record the thread so a tester's reply can be traced back to the
-            # work items it should reopen -- a Slack reply carries none of that.
-            merge = result.merge_actions
-            if merge and (
-                merge.qa_thread_ts
-                or merge.qa_email_message_id
-                or merge_out.qa_slack_text
-                or merge_out.qa_email_body
-                or settings.close_on_qa_signoff
-            ):
-                db.add(models.QAThread(
-                    repo=job.repo,
-                    pr_number=job.pr_number,
-                    pr_url=result.context.url,
-                    # Prefer the id Slack resolved the post to; an inbound
-                    # event never carries the "#web" name typed at
-                    # registration, so storing that name matches nothing.
-                    slack_channel=(
-                        merge.qa_channel_id
-                        or settings.slack_channel
-                    ),
-                    slack_thread_ts=merge.qa_thread_ts,
-                    email_message_id=merge.qa_email_message_id,
-                    ticket_keys_json=json.dumps([t.key for t in result.context.tickets]),
-                    issue_numbers_json=json.dumps([
-                        i.number for i in result.context.linked_issues
-                        if i.relation == "closes"
-                    ]),
-                    owner_id=job.owner_id,
-                ))
-                db.commit()
 
         job.result_json = result.model_dump_json()
         job.status = schemas.PRJobStatus.completed.value
         job.completed_at = datetime.now(UTC)
         db.commit()
+
+        # After the run is stored: asking the testers from staging reads it.
+        if is_merge and (staging or not has_testers):
+            keys = work_item_keys(result.context, job.repo)
+            try:
+                await releases.hand_over(
+                    db, owner_id=job.owner_id, settings=settings,
+                    configs=integration_configs,
+                    step="staging" if staging else "production",
+                    repo=job.repo, pr_number=job.pr_number,
+                    ticket_key=keys[0] if keys else None, tested=False,
+                )
+            except Exception as e:
+                # The merge is done; this must not read as a failed one.
+                db.rollback()
+                logger.warning(
+                    "Could not hand over %s#%s: %s", job.repo, job.pr_number, e
+                )
+                result.errors.append(f"DevOps was not asked: {e}")
+                job.result_json = result.model_dump_json()
+                db.commit()
 
     except Exception as e:
         job = db.query(models.PRJob).filter(models.PRJob.id == job_id).first()
