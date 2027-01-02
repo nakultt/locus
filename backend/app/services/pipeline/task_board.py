@@ -1122,7 +1122,18 @@ def detail_for(
         if review.last_reviewer and review.last_reviewer not in logins:
             logins.append(review.last_reviewer)
 
+    # Imported here: the record's sweep asks this module what is assigned.
+    from app.services.pipeline import task_record
+
+    current = pr_idents[-1] if pr_idents else None
+    record = task_record.read(db, owner_id, card.key, current)
+    user = db.get(models.User, owner_id)
+    zone = user.timezone if user else None
+
     return schemas.TaskDetail(
+        history=record.history(),
+        problem=record.task.problem if record.task else None,
+        markdown=record.markdown(STAGE_LABELS[card.stage], zone),
         card=card,
         analysis=analysis,
         job_status=job_status,

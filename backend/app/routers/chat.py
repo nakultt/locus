@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app import crud, models, schemas
 from app.core.database import get_db
 from app.core.dependencies import get_current_user, get_integration_configs
+from app.routers.task_record import answer_about
 from app.services.chat.agent import process_chat_message, process_chat_message_streaming
 from app.services.chat.llm import check_llm_available
 
@@ -83,7 +84,13 @@ async def chat(
         role="user",
         content=request.message
     )
-    
+
+    # A conversation about a work item reads its record and does nothing else,
+    # so it needs no integration and is given no tools.
+    if conversation.task_key:
+        message = await answer_about(db, current_user, conversation, history, request.message)
+        return schemas.ChatResponse(message=message, conversation_id=conversation_id)
+
     # Get user's connected integrations
     integrations = crud.get_user_integrations(db, current_user.id)
     if not integrations:
@@ -227,7 +234,26 @@ async def chat_stream(
         role="user",
         content=request.message
     )
-    
+
+    if conversation.task_key:
+        # Answered before the stream opens, and in one event: there are no
+        # steps to report.
+        try:
+            message = await answer_about(
+                db, current_user, conversation, history, request.message
+            )
+            event = {"event_type": "complete", "data": {
+                "message": message, "actions_taken": [],
+                "conversation_id": conversation_id,
+            }}
+        except HTTPException as e:
+            event = {"event_type": "error", "data": {
+                "message": e.detail, "conversation_id": conversation_id,
+            }}
+        return StreamingResponse(
+            iter([f"data: {json.dumps(event)}\n\n"]), media_type="text/event-stream"
+        )
+
     # Get user's connected integrations
     integrations = crud.get_user_integrations(db, current_user.id)
     if not integrations:
