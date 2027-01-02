@@ -12,7 +12,9 @@ Two tokens are used:
 """
 
 import logging
+from datetime import UTC, datetime, timedelta
 
+import httpx
 from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, Field
 from slack_sdk import WebClient
@@ -317,3 +319,102 @@ def get_slack_tools(bot_token: str, user_token: str = "") -> list[BaseTool]:
         )
 
     return tools
+
+
+# ============== Direct calls ==============
+
+API = "https://slack.com/api"
+
+
+async def _call(token: str, method: str, **kwargs) -> dict:
+    """
+    One Web API call. Slack answers 200 to a refusal and puts the reason in the
+    body, so it is raised here rather than read as an empty result.
+    """
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        response = await client.post(
+            f"{API}/{method}", headers={"Authorization": f"Bearer {token}"}, **kwargs
+        )
+    if response.status_code == 429:
+        wait = response.headers.get("Retry-After", "a few")
+        raise RuntimeError(f"Slack rate limit; retry after {wait} seconds")
+    payload = response.json()
+    if not payload.get("ok"):
+        raise RuntimeError(f"Slack refused the request: {payload.get('error', 'unknown')}")
+    return payload
+
+
+async def ids(bot_token: str, user_token: str) -> tuple[str | None, str | None]:
+    """The member ids behind the tokens: the app's, and the person's."""
+    found = []
+    for token in (bot_token, user_token):
+        found.append((await _call(token, "auth.test")).get("user_id") if token else None)
+    return found[0], found[1]
+
+
+async def answer(
+    bot_token: str, user_token: str, channel: str, text: str, thread_ts: str | None = None
+) -> None:
+    """
+    Answer where a message was written. The app is not in the person's own
+    conversations, so there it goes out as the person.
+    """
+    body = {"channel": channel, "text": text}
+    if thread_ts:
+        body["thread_ts"] = thread_ts
+    try:
+        if not bot_token:
+            raise RuntimeError("Slack refused the request: not_in_channel")
+        await _call(bot_token, "chat.postMessage", json=body)
+    except RuntimeError as e:
+        elsewhere = "channel_not_found" in str(e) or "not_in_channel" in str(e)
+        if not (user_token and elsewhere):
+            raise
+        await _call(user_token, "chat.postMessage", json=body)
+
+
+async def written(user_token: str, query: str, since: float) -> list[dict]:
+    """
+    What a search of the person's own Slack finds that people wrote after
+    `since` (Unix seconds), newest first.
+    """
+    # `after:` works in whole days and excludes the one it names, so ask for
+    # earlier and apply the exact moment to each match.
+    day = datetime.fromtimestamp(since, UTC) - timedelta(days=2)
+    full = f"{query} after:{day:%Y-%m-%d}"
+    found: list[dict] = []
+    for page in range(1, 6):
+        payload = await _call(
+            user_token, "search.messages",
+            data={"query": full, "count": 100, "sort": "timestamp", "page": page},
+        )
+        messages = payload.get("messages") or {}
+        matches = messages.get("matches") or []
+        for match in matches:
+            channel = match.get("channel") or {}
+            ts, channel_id = match.get("ts"), channel.get("id")
+            if not (ts and channel_id) or match.get("bot_id") or float(ts) < since:
+                continue
+            link = match.get("permalink") or None
+            thread = None
+            if link and "thread_ts=" in link:
+                thread = link.split("thread_ts=", 1)[1].split("&", 1)[0]
+            found.append({
+                "channel": channel_id,
+                "place": channel.get("name") or None,
+                "ts": ts,
+                # A message that starts a thread names itself.
+                "thread": thread if thread != ts else None,
+                "who": match.get("user") or "",
+                "name": match.get("username") or None,
+                "text": match.get("text") or "",
+                "link": link,
+                "private": bool(channel.get("is_im")),
+                "group": bool(channel.get("is_mpim")),
+                "team": match.get("team"),
+                "user_team": match.get("user_team"),
+            })
+        pages = (messages.get("paging") or {}).get("pages") or 1
+        if not matches or page >= pages:
+            break
+    return found

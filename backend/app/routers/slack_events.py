@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 from app import models
 from app.core.database import get_db
 from app.core.dependencies import get_integration_configs
-from app.services.pipeline import comms_log, report_sync
+from app.services.pipeline import colleagues, comms_log, report_sync
 from app.services.pipeline.agent_settings import resolve_settings
 from app.services.pipeline.pr_agent import work_item_keys_for
 from app.services.pipeline.qa_feedback import handle_qa_reply
@@ -177,7 +177,7 @@ async def slack_events(
     # is the ordinary case. The QA lookup below still requires one, because a
     # QA reply is by construction a threaded reply.
     if not thread_ts:
-        return await _maybe_answer_interruption(db, event, channel, None)
+        return await _for_the_person(db, payload, event, channel, None)
 
     # The timestamp alone is effectively unique -- it is a per-message clock
     # value, not a per-channel counter -- so match on it and use the channel
@@ -199,7 +199,7 @@ async def slack_events(
         # path too -- the busy reply is posted by the bot, and without that
         # guard it would answer itself, the same self-triggering failure the
         # `@locus ignore` marker rule prevents.
-        return await _maybe_answer_interruption(db, event, channel, thread_ts)
+        return await _for_the_person(db, payload, event, channel, thread_ts)
 
     # Backfill the id so the exact match works from here on.
     if thread.slack_channel != channel:
@@ -305,11 +305,40 @@ async def slack_events(
     return {"ok": True, "verdict": outcome["verdict"]}
 
 
+async def _for_the_person(
+    db: Session,
+    payload: dict,
+    event: dict,
+    channel: str,
+    thread_ts: str | None,
+) -> dict:
+    """
+    A message no loop claimed: someone may be asking about a work item, or for
+    a person who is busy. What a question is told says more than that they are
+    busy, so an account that answered sends no busy reply.
+
+    Answered inside the request like the QA path above, for the same reason the
+    retry guard exists.
+    """
+    answered: set[int] = set()
+    # A thread with the DevOps team is read by what follows the deployment.
+    if not (thread_ts and colleagues.release_asked_in(db, channel, thread_ts)):
+        try:
+            answered = await colleagues.on_message(
+                db, event, payload.get("authorizations") or []
+            )
+        except Exception:
+            db.rollback()
+            logger.exception("Could not take in a Slack message")
+    return await _maybe_answer_interruption(db, event, channel, thread_ts, answered)
+
+
 async def _maybe_answer_interruption(
     db: Session,
     event: dict,
     channel: str,
     thread_ts: str | None,
+    answered: set[int],
 ) -> dict:
     """
     Answer somebody who reached the owner while they were booked.
@@ -337,6 +366,8 @@ async def _maybe_answer_interruption(
         return {"ok": True}
 
     settings = rows[0]
+    if settings.owner_id in answered:
+        return {"ok": True}
     user = db.query(models.User).filter(models.User.id == settings.owner_id).first()
     if user is None:
         return {"ok": True}
